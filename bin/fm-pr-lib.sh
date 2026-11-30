@@ -321,6 +321,25 @@ fm_pr_url_parse() {
     FM_PR_NUMBER=${BASH_REMATCH[3]}
     return 0
   fi
+  # Bitbucket Cloud serves pull requests at
+  # https://bitbucket.org/<workspace>/<repo>/pull-requests/<id>.
+  # The plural "pull-requests" segment never collides with GitHub (/pull/),
+  # GitLab (/-/merge_requests/), Gerrit (/c/<project>/+/), or Forgejo (/pulls/).
+  pattern='^https://(bitbucket\.org)/([A-Za-z0-9._-]{1,100})/([A-Za-z0-9._-]{1,100})/pull-requests/([1-9][0-9]*)$'
+  if [[ "$raw" =~ $pattern ]]; then
+    fm_pr_forgejo_segment_valid "${BASH_REMATCH[2]}" || return 1
+    fm_pr_forgejo_segment_valid "${BASH_REMATCH[3]}" || return 1
+    FM_PR_PROVIDER=bitbucket
+    FM_PR_URL=$raw
+    FM_PR_HOST=${BASH_REMATCH[1]}
+    FM_PR_PATH="${BASH_REMATCH[2]}/${BASH_REMATCH[3]}"
+    # shellcheck disable=SC2034
+    FM_PR_OWNER=${BASH_REMATCH[2]}
+    # shellcheck disable=SC2034
+    FM_PR_REPO=${BASH_REMATCH[3]}
+    FM_PR_NUMBER=${BASH_REMATCH[4]}
+    return 0
+  fi
   # Forgejo/Gitea serve pulls at owner/repo/pulls/<n>: plural "pulls", no "/-/"
   # route separator and no "/+/" change separator, so this shape never collides
   # with the GitLab or Gerrit patterns above.
@@ -1463,6 +1482,67 @@ fm_pr_gerrit_read_revision() {  # <host> <number>
   # Consumed by bin/fm-dod-lib.sh fm_dod_gerrit_change_carries_head.
   # shellcheck disable=SC2034
   FM_PR_RECORD_REVISION=$revision
+}
+
+# Read a Bitbucket Cloud pull request record through bitbucket-axi api --json.
+# Only a record whose state string is non-empty is accepted; anything else
+# returns 1 for an honest unknown.
+fm_pr_bitbucket_read_record() {  # <path> <number>
+  local path=$1 number=$2 json fields line
+  local total=0 named=0 state='' merged='false' head='' dest_branch='' dest_head=''
+  FM_PR_RECORD_STATE=
+  FM_PR_RECORD_MERGED=
+  FM_PR_RECORD_HEAD=
+  FM_PR_RECORD_DEST_BRANCH=
+  FM_PR_RECORD_DEST_HEAD=
+  command -v bitbucket-axi >/dev/null 2>&1 || return 1
+  command -v jq >/dev/null 2>&1 || return 1
+  case "$number" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  if ! json=$(bitbucket-axi api "/repositories/$path/pullrequests/$number" --json 2>/dev/null) \
+    || [ -z "$json" ]; then
+    return 1
+  fi
+  if ! fields=$(printf '%s' "$json" | jq -r '
+      if type == "object" and (.state | type) == "string" and .state != ""
+      then
+        "state=" + .state,
+        "head=" + (.source.commit.hash // ""),
+        "dest_branch=" + (.destination.branch.name // ""),
+        "dest_head=" + (.destination.commit.hash // "")
+      else
+        error("invalid bitbucket pull request record")
+      end' 2>/dev/null); then
+    return 1
+  fi
+  while IFS= read -r line; do
+    total=$((total + 1))
+    case "$line" in
+      state=*) state=${line#state=} ;;
+      head=*) head=${line#head=} ;;
+      dest_branch=*) dest_branch=${line#dest_branch=} ;;
+      dest_head=*) dest_head=${line#dest_head=} ;;
+      *) continue ;;
+    esac
+    named=$((named + 1))
+  done <<FIELDS
+$fields
+FIELDS
+  if [ "$named" -ne 4 ] || [ "$total" -ne 4 ] || [ -z "$state" ]; then
+    return 1
+  fi
+  [ "$state" != MERGED ] || merged=true
+  # shellcheck disable=SC2034
+  FM_PR_RECORD_STATE=$state
+  # shellcheck disable=SC2034
+  FM_PR_RECORD_MERGED=$merged
+  # shellcheck disable=SC2034
+  FM_PR_RECORD_HEAD=$head
+  # shellcheck disable=SC2034
+  FM_PR_RECORD_DEST_BRANCH=$dest_branch
+  # shellcheck disable=SC2034
+  FM_PR_RECORD_DEST_HEAD=$dest_head
 }
 
 fm_pr_poll_retirement_data_valid() {

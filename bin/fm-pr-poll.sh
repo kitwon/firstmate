@@ -568,6 +568,30 @@ case "$provider" in
         end' 2>/dev/null) || exit $unknown
     [ "$merged" = true ] && printf '%s\n' merged
     ;;
+  bitbucket)
+    [ "$host" = bitbucket.org ] || exit 0
+    case "$path" in
+      */*/*|/*|*/) exit 0 ;;
+    esac
+    owner=${path%%/*}
+    repo=${path#*/}
+    [ "$owner" != "$path" ] || exit 0
+    for segment in "$owner" "$repo"; do
+      [ "${#segment}" -ge 1 ] && [ "${#segment}" -le 100 ] || exit 0
+      case "$segment" in
+        .|..|*.git|*[!A-Za-z0-9._-]*) exit 0 ;;
+      esac
+    done
+    [ "$url" = "https://bitbucket.org/$owner/$repo/pull-requests/$number" ] || exit 0
+    command -v bitbucket-axi >/dev/null 2>&1 || exit 0
+    command -v jq >/dev/null 2>&1 || exit 0
+    state=$(bitbucket-axi api "/repositories/$owner/$repo/pullrequests/$number" --json 2>/dev/null | jq -r '
+      if type == "object" and (.state | type) == "string" and .state != ""
+      then .state
+      else error("invalid bitbucket pull request record")
+      end' 2>/dev/null) || exit $unknown
+    [ "$state" = MERGED ] && printf '%s\n' merged
+    ;;
   *) exit 0 ;;
 esac
 exit 0

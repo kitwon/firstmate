@@ -197,7 +197,7 @@ EOF
 # than a local branch carrying commits origin has never received.
 fm_mode_publishes() {  # <mode>
   case "$1" in
-    no-mistakes|direct-PR) return 0 ;;
+    no-mistakes|direct-PR|prove-it-works) return 0 ;;
   esac
   return 1
 }
@@ -211,9 +211,9 @@ fm_mode_publishes() {  # <mode>
 fm_forge_valid_for_mode() {  # <forge> <mode> <caller>
   local forge=$1 mode=$2 caller=$3
   case "$forge" in
-    none|gerrit|forgejo|external) ;;
+    none|gerrit|forgejo|external|bitbucket) ;;
     *)
-      echo "error: $caller: unknown forge '$forge' (expected none, gerrit, forgejo, or external)" >&2
+      echo "error: $caller: unknown forge '$forge' (expected none, gerrit, forgejo, external, or bitbucket)" >&2
       return 1 ;;
   esac
   if [ "$forge" != none ] && [ "$mode" = local-only ]; then
@@ -222,6 +222,14 @@ fm_forge_valid_for_mode() {  # <forge> <mode> <caller>
   fi
   if [ "$forge" = external ] && [ "$mode" != direct-PR ]; then
     echo "error: $caller: forge=external ships direct-PR only for now; the pipeline's push, pr, and ci steps would push to the shared origin" >&2
+    return 1
+  fi
+  if [ "$mode" = prove-it-works ] && [ "$forge" != bitbucket ]; then
+    echo "error: $caller: mode=prove-it-works ships with forge=bitbucket only in this initial implementation" >&2
+    return 1
+  fi
+  if [ "$forge" = bitbucket ] && [ "$mode" != prove-it-works ]; then
+    echo "error: $caller: forge=bitbucket ships mode=prove-it-works only in this initial implementation" >&2
     return 1
   fi
   return 0
@@ -316,7 +324,7 @@ fm_base_branch_valid() {  # <base> <mode> <forge> <caller>
     echo "error: $caller: a base branch cannot ship mode=local-only, whose landing fast-forwards local main; ship no-mistakes or direct-PR, which open a pull request against the base" >&2
     return 1
   fi
-  if [ "$forge" != none ]; then
+  if [ "$forge" != none ] && [ "$forge" != bitbucket ]; then
     echo "error: $caller: a base branch is not supported on forge=$forge" >&2
     return 1
   fi
@@ -365,6 +373,9 @@ fm_ship_rule_one() {  # <no-mistakes|direct-PR|local-only> <task-id> [branch] [<
       ;;
     no-mistakes)
       printf '%s\n' "1. Never push to $target. Never merge a PR."
+      ;;
+    prove-it-works)
+      printf '%s\n' "1. Never push to $target (push only your \`$branch\` branch). Never merge a PR."
       ;;
     *)
       echo "error: fm_ship_rule_one: unknown delivery mode '$mode'" >&2
@@ -714,6 +725,9 @@ fm_dod_block() {  # <mode> <task-id> [branch] [<forge>] [<base>] [<consent>] [<p
     contract_forge=' forge=forgejo'
     forge_cli=tea
     draft_check="(\`tea api --repo <owner>/<repo> /repos/{owner}/{repo}/pulls/<number>\` must show \`draft\` as false, where <owner>/<repo> and <number> come from your PR URL); Forgejo marks a draft by a work-in-progress title prefix such as \`WIP:\`, so if it is a draft, remove that prefix with \`tea pulls edit <number> --repo <owner>/<repo> --title '<title without the prefix>'\`."
+  elif [ "$forge" = bitbucket ]; then
+    contract_forge=' forge=bitbucket'
+    forge_cli=bitbucket-axi
   fi
   if [ -n "$base" ]; then
     printf -v base_q '%q' "$base"
@@ -829,6 +843,21 @@ If you deliberately keep the PR a draft, append \`paused [at=<epoch>]: {why the 
 Do NOT run /no-mistakes. The configured merge authority decides whether to merge the PR; firstmate relays the outcome.
 EOF
       ;;
+    prove-it-works:bitbucket)
+      cat <<EOF
+# Definition of done
+Delivery contract: mode=prove-it-works$contract_forge$contract_consent
+Ship branch: $branch
+This task ships **prove-it-works** on Bitbucket Cloud with manual landing.
+The task is complete only when committed on your branch.
+1. Invoke \`principle-prove-it-works\` for real-artifact inspection and \`pr\` for the pull request body from its current template.
+2. Exercise the real change, record initial evidence in \`data/$id/result.md\`, and when \`pre_request\` is specified in your spec, execute the full acceptance checklist before requesting review.
+3. Push a clean commit on \`$branch\`, open or update your Bitbucket PR using \`bitbucket-axi\`$pr_base, read the written description back via \`bitbucket-axi pr view <id> --full\`, check required pipelines, and fix or reply on known bot findings.
+4. Request review by appending \`done [at=<epoch>]: review requested for PR {url}\` (full \`https://bitbucket.org/<workspace>/<repo>/pull-requests/<id>\` URL) to the status file and stopping.
+5. Firstmate assigns an independent reviewer (\`knock-off\`) and routes any consolidated findings to your steering inbox. Remediate findings or reply on bot threads, push a clean commit, update the PR, and request review again with \`done [at=<epoch>]: review requested for PR {url}\`.
+Do NOT run /no-mistakes and do NOT merge the PR. Once Firstmate confirms readiness, an authorized human lands the PR manually on Bitbucket.
+EOF
+      ;;
     local-only:*)
       cat <<EOF
 # Definition of done
@@ -910,7 +939,7 @@ fm_dod_note_reports_ci_ready() {  # <note>
 # not the bare letters PR inside words such as PROD or PROPERTIES.
 fm_dod_note_has_pr_reference() {  # <note>
   printf '%s' "$1" \
-    | grep -Eq '(^|[^[:alnum:]])PR[[:space:]]*#[0-9]+([^[:alnum:]]|$)|/pull/[0-9]+([^[:alnum:]]|$)|/pulls/[0-9]+([^[:alnum:]]|$)|/merge_requests/[0-9]+([^[:alnum:]]|$)'
+    | grep -Eq '(^|[^[:alnum:]])PR[[:space:]]*#[0-9]+([^[:alnum:]]|$)|/pull/[0-9]+([^[:alnum:]]|$)|/pulls/[0-9]+([^[:alnum:]]|$)|/pull-requests/[0-9]+([^[:alnum:]]|$)|/merge_requests/[0-9]+([^[:alnum:]]|$)'
 }
 
 # 0 when a done: note reports a change published to a Gerrit review server
@@ -984,6 +1013,11 @@ fm_dod_should_gate_ship_done() {  # <kind> <mode> <line>
   note=$(status_line_note "$3")
   case "$2" in
     direct-PR|local-only) return 0 ;;
+    prove-it-works)
+      case "$note" in
+        review\ requested*) return 1 ;;
+        *) return 0 ;;
+      esac ;;
     no-mistakes|'')
       fm_dod_note_reports_ci_ready "$note" || fm_dod_note_reports_published_change "$note" ;;
     *) return 1 ;;

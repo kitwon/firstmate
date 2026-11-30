@@ -1328,13 +1328,13 @@ else
       exit 1
     }
     case "$MODE" in
-    no-mistakes | direct-PR | local-only) ;;
+    no-mistakes | direct-PR | local-only | prove-it-works) ;;
     no-mistakes-prod-only)
       echo "error: no-mistakes-prod-only is a registry policy, not a task mode; classify this task's surface and resolve it to no-mistakes or direct-PR at intake" >&2
       exit 1
       ;;
     *)
-      echo "error: --mode must be one of no-mistakes, direct-PR, local-only (got '$MODE')" >&2
+      echo "error: --mode must be one of no-mistakes, direct-PR, local-only, prove-it-works (got '$MODE')" >&2
       exit 1
       ;;
     esac
@@ -4442,7 +4442,7 @@ fi
 
 delivery_rigor_rank() { # <mode> -> 3 (most rigor) .. 1 (least); 0 = not a task mode
   case "$1" in
-  no-mistakes) echo 3 ;;
+  no-mistakes | prove-it-works) echo 3 ;;
   direct-PR) echo 2 ;;
   local-only) echo 1 ;;
   *) echo 0 ;;
@@ -4552,6 +4552,10 @@ if [ "$KIND" = ship ]; then
   # manufacture one.
   if [ "$STANDING_FORGE" = gerrit ] && [ "$YOLO" = on ]; then
     echo "error: --yolo on is refused for $ID: $PROJ_NAME is registered forge=gerrit, where yolo is inactive because a Code-Review+2 is a positive attributed claim that a named human approved and firstmate must not manufacture one (captain's decision 2026-09-15); spawn with --yolo off" >&2
+    exit 1
+  fi
+  if { [ "$MODE" = prove-it-works ] || [ "$STANDING_FORGE" = bitbucket ]; } && [ "$YOLO" = on ]; then
+    echo "error: --yolo on is refused for $ID: prove-it-works / forge=bitbucket supports manual landing only; spawn with --yolo off" >&2
     exit 1
   fi
   # An external review tool uploads its own snapshot, so this task must never

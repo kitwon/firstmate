@@ -297,6 +297,10 @@ if [ "$PROVIDER" = gerrit ]; then
   echo "error: firstmate does not submit a Gerrit change: submitting requires an attributed human approval it must not manufacture, so a human submits the change on the server" >&2
   exit 2
 fi
+if [ "$PROVIDER" = bitbucket ]; then
+  echo "error: firstmate does not merge a Bitbucket Cloud pull request: prove-it-works supports manual landing on Bitbucket only" >&2
+  exit 2
+fi
 shift 2
 ATTENDED_OVERRIDE=false
 UPDATE_BRANCH=false

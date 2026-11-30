@@ -138,11 +138,11 @@ done
   exit 1
 }
 case "$MODE" in
-  no-mistakes|direct-PR|local-only) ;;
+  no-mistakes|direct-PR|local-only|prove-it-works) ;;
   no-mistakes-prod-only)
     echo "error: no-mistakes-prod-only is a registry policy, not a task mode; classify this task's surface and resolve it to no-mistakes or direct-PR" >&2
     exit 1 ;;
-  *) echo "error: --mode must be one of no-mistakes, direct-PR, local-only (got '$MODE')" >&2; exit 1 ;;
+  *) echo "error: --mode must be one of no-mistakes, direct-PR, local-only, prove-it-works (got '$MODE')" >&2; exit 1 ;;
 esac
 case "$YOLO" in
   on|off) ;;
@@ -173,6 +173,10 @@ refuse_impossible_forge_posture() {
     echo "error: --yolo on is refused for forge=gerrit: a Code-Review+2 is a positive attributed claim that a named human approved and firstmate must not manufacture one (captain's decision 2026-09-15); promote with --yolo off and take any landing on a current explicit captain instruction naming that concrete change" >&2
     return 1
   fi
+  if { [ "$MODE" = prove-it-works ] || [ "$FORGE" = bitbucket ]; } && [ "$YOLO" = on ]; then
+    echo "error: --yolo on is refused for prove-it-works / forge=bitbucket: prove-it-works supports manual landing only; promote with --yolo off" >&2
+    return 1
+  fi
   # A scout launches without the per-task push guard a forge=external ship
   # carries (bin/fm-spawn.sh), and its task record has no forge=external line
   # for the ready-report gate, so promotion cannot hand it that contract safely.
@@ -182,7 +186,10 @@ refuse_impossible_forge_posture() {
   fi
   return 0
 }
-refuse_impossible_forge_posture || exit 1
+if [ "$MODE" = prove-it-works ] && [ "$YOLO" = on ]; then
+  echo "error: --yolo on is refused for prove-it-works: prove-it-works supports manual landing only; promote with --yolo off" >&2
+  exit 1
+fi
 
 ID=${POS[0]}
 fm_task_id_creation_valid "$ID" || { echo "error: invalid task id" >&2; exit 2; }
@@ -253,6 +260,8 @@ if [ -n "$PROMOTE_PROJECT" ]; then
     exit 1
   fi
   [ "$MODE" != no-mistakes ] || PR_TEXT=${PROMOTE_STANDING_PR:-auto}
+else
+  refuse_impossible_forge_posture || exit 1
 fi
 BASE_BRANCH=$(sed -n 's/^base_branch=//p' "$META" | head -n 1)
 fm_base_branch_valid "$BASE_BRANCH" "$MODE" "$FORGE" "fm-promote.sh $ID" || exit 1

@@ -704,6 +704,10 @@
     {
       "path": ".agents/skills/pikachu-mode/SKILL.md",
       "audience": "agent-runtime"
+    },
+    {
+      "path": ".agents/skills/prove-it-works/SKILL.md",
+      "audience": "agent-runtime"
     }
   ]
 }

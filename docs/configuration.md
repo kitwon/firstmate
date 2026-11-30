@@ -3926,3 +3926,14 @@ A live lock, a missing `lsof`, any failed check, or any other fetch failure keep
 Every wait, retry, and removal is printed to stderr, and a successful recovery also prints one `recovered:` summary line to stdout so a session-start refresh - which discards fleet-sync stderr and relays only stdout - still surfaces it.
 
 The shared staleness proof lives in `bin/fm-lock-lib.sh`, which both `fm-teardown.sh` and `fm-fleet-sync.sh` use.
+
+## Prove-it-works project policy (config/prove-it-works/<project>.json)
+
+Each project registered in `prove-it-works` mode stores its private Bitbucket Cloud policy under `config/prove-it-works/<project>.json` and is parsed as JSON data.
+The policy requires `repository` (`<workspace>/<repo>`), `destination` (target branch), `required_selectors` (array of Bitbucket pipeline selector strings), and `ai_review`.
+When `ai_review.mode` is `bot`, `ai_review.bot_identity` must specify at least one of `uuid`, `username`, or `display_name`, and `ai_review.completion_signal` must specify either `pipeline_selector` with `selector` or `comment_marker` with `marker`.
+When `ai_review.mode` is `none`, `ai_review.no_review_evidence` must name the repository evidence supporting the absence of an AI review pipeline.
+Optional `checklist_timing` defaults to `after_request` and accepts `pre_request` per task.
+Optional `limits.max_task_rounds` and `limits.max_stage_rounds` each default to `10`.
+Optional `timeouts.pipeline_register_seconds` and `timeouts.bot_publish_seconds` default to `60` and `120`.
+[`bin/fm-prove-it-works.sh`](../bin/fm-prove-it-works.sh) owns policy validation, preflight, candidate snapshots, generation binding, and live readiness checks.

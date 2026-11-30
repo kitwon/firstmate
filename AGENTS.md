@@ -239,6 +239,7 @@ The path's worker, automated gates, and captain approval remain authoritative:
 
 - **no-mistakes** runs the full pipeline through a PR, then waits for the configured merge authority.
 - **direct-PR** has the worker push and open a PR without the no-mistakes pipeline, then waits for the configured merge authority.
+- **prove-it-works** runs implementer and independent reviewer rounds on Bitbucket Cloud with manual landing (load `prove-it-works` when a task uses that mode).
 - **local-only** has the worker stop with a clean ready branch, then waits for the configured merge authority before firstmate uses the guarded fast-forward merge path.
 
 A home with `config/draft-first-landing` renders a draft-first contract for publishing tasks: the worker opens one draft PR at its first handoff and holds for the captain's landing approval, that approval starts exactly one no-mistakes run for the current head, and the same PR becomes ready after that run passes (`ship-landing` owns those supervision steps; merge authority is unchanged).

@@ -21,6 +21,7 @@ Of those readers only `bin/fm-pr-check.sh` fetches the copy's remotes before it 
 A refusal that says it could not refresh a remote decided on the last-known refs, so retry it once that remote is reachable.
 Otherwise that blocked reading is the gate working, not a stuck worker, so steer the worker on the commit the refusal names rather than waiting.
 A `forge=external` task reports `done [at=<epoch>]: review <url> uploaded for review` instead: run `bin/fm-review-check.sh <id> <review url>` rather than `bin/fm-pr-check.sh`, which arms no merge watch, then always escalate the review URL to the captain whatever the yolo setting, because firstmate can neither observe nor perform its approval or merge.
+A `prove-it-works` task (`forge=bitbucket`) never marks a PR ready on the worker's `done: review requested for PR <url>` alone: load `prove-it-works`, run `bin/fm-prove-it-works.sh check-ready <id> --worktree <wt>` after an independent `pass` verdict, then arm `bin/fm-pr-check.sh <id> <url>` and escalate to the captain for manual Bitbucket landing while retaining the subordinate reviewer until merge or stop.
 A direct-PR worker pushes that commit to its PR branch, and a local-only worker commits it on its ship branch.
 A no-mistakes worker re-validates it with /no-mistakes so the pipeline stays the one publisher; it never pushes from its copy.
 In no-mistakes mode the earlier `done [at=<epoch>]: {summary}` is the pipeline handoff and is not gated.

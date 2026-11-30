@@ -1767,6 +1767,16 @@ pr_is_merged() {
     head=$FM_PR_RECORD_HEAD
     fm_pr_head_valid "$head" || return 1
     resolved_url=$FM_PR_URL
+  elif fm_pr_url_parse "$target" && [ "$FM_PR_PROVIDER" = bitbucket ]; then
+    fm_pr_bitbucket_read_record "$FM_PR_PATH" "$FM_PR_NUMBER" || return 1
+    [ "$FM_PR_RECORD_MERGED" = true ] || return 1
+    head=$FM_PR_RECORD_HEAD
+    [ -n "$head" ] || return 1
+    if ! fm_pr_head_valid "$head"; then
+      head=$(git -C "$WT" rev-parse --verify --quiet "${head}^{commit}" 2>/dev/null) || return 1
+    fi
+    fm_pr_head_valid "$head" || return 1
+    resolved_url=$FM_PR_URL
   else
     view=$(cd "$WT" && gh pr view "$target" --json state,headRefOid,url -q '.state + "\t" + .headRefOid + "\t" + .url' 2>/dev/null) || return 1
     state=${view%%$'\t'*}

@@ -324,6 +324,13 @@ if [ "$PROVIDER" = forgejo ]; then
   }
 fi
 
+if [ "$PROVIDER" = bitbucket ]; then
+  if ! command -v bitbucket-axi >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+    echo "error: watching a Bitbucket Cloud pull request requires bitbucket-axi and jq on PATH" >&2
+    exit 1
+  fi
+fi
+
 # The draft state is read before anything is recorded or armed. Only a positive
 # draft reading refuses, because an unreadable one must not block arming.
 if [ "$PROVIDER" = github ] && [ "${FM_PR_CHECK_MERGE:-}" != 1 ] && command -v gh >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then

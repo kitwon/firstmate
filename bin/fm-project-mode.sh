@@ -249,7 +249,7 @@ EOF
 forge=${rest_forge:-none}
 pr=${rest_pr:-auto}
 case "$mode" in
-  no-mistakes|direct-PR|local-only|no-mistakes-prod-only) ;;
+  no-mistakes|direct-PR|local-only|prove-it-works|no-mistakes-prod-only) ;;
   *) echo "warn: unknown mode \"$mode\" for $NAME; defaulting to no-mistakes off" >&2; mode=no-mistakes; yolo=off; branch=$DEFAULT_BRANCH_PREFIX ;;
 esac
 case "$yolo" in on|off) ;; *) yolo=off ;; esac
@@ -259,7 +259,7 @@ if [ "$BRANCH_PREFIX_QUERY" -eq 1 ]; then
 fi
 
 case "$forge" in
-  none|forge=gerrit|forge=forgejo|forge=external) forge=${forge#forge=} ;;
+  none|forge=gerrit|forge=forgejo|forge=external|forge=bitbucket) forge=${forge#forge=} ;;
   forge=)
     echo "refused: empty forge binding \"forge=\" registered for $NAME in $REG; the accepted values are forge=gerrit, forge=forgejo, and forge=external, or no forge token at all for a forge whose pull requests no-mistakes already drives; correct the registry entry" >&2
     exit 3 ;;
@@ -269,6 +269,14 @@ case "$forge" in
 esac
 if [ "$forge" != none ] && [ "$mode" = local-only ]; then
   echo "refused: $NAME is registered local-only with forge=$forge in $REG; local-only publishes nothing, so a forge has no meaning there, and its landing would fast-forward local main with content the review server has never seen; register no-mistakes or direct-PR to publish through the forge, or drop the forge token to keep the project local" >&2
+  exit 3
+fi
+if [ "$mode" = prove-it-works ] && [ "$forge" != bitbucket ]; then
+  echo "refused: $NAME is registered prove-it-works with forge=$forge in $REG; prove-it-works supports forge=bitbucket only in this initial implementation" >&2
+  exit 3
+fi
+if [ "$forge" = bitbucket ] && [ "$mode" != prove-it-works ]; then
+  echo "refused: $NAME is registered $mode with forge=bitbucket in $REG; forge=bitbucket supports prove-it-works only in this initial implementation" >&2
   exit 3
 fi
 if [ "$WANT_FORGE" -eq 1 ]; then
@@ -307,6 +315,10 @@ if [ "$forge" = gerrit ] && [ "$yolo" = on ]; then
 fi
 if [ "$forge" = external ] && [ "$yolo" = on ]; then
   echo "refused: +yolo is registered for $NAME but yolo is inactive for forge=external, so this reports yolo=off: firstmate can neither observe nor perform the review tool's approval or merge, so every review escalates" >&2
+  yolo=off
+fi
+if { [ "$mode" = prove-it-works ] || [ "$forge" = bitbucket ]; } && [ "$yolo" = on ]; then
+  echo "refused: +yolo is registered for $NAME but yolo is inactive for prove-it-works/forge=bitbucket, so this reports yolo=off: prove-it-works supports manual Bitbucket Cloud landing only" >&2
   yolo=off
 fi
 # A conditional policy is not a task mode. Mechanical callers get its most
