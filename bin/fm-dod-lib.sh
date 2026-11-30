@@ -35,6 +35,15 @@
 # captain-approved <host>/<owner>/<repo> publication scope for this one task,
 # rendered as an `upstream-consent=<scope>` suffix token on the Delivery
 # contract line so brief, spawn record, and worker instructions agree.
+# The optional eighth argument is the issue the task fixes, from bin/fm-brief.sh
+# --closes: an explicit positive number, never inferred from the task id, title,
+# or branch. It renders a `closes=<n>` suffix token on the Delivery contract line
+# and tells the worker to pass `--closes <n>` on every `no-mistakes axi run` that
+# starts a run, because a run started without it drops the reference; under
+# pr=manual, which skips the pr step that `--closes` cannot combine with, it
+# names only the plain `Closes #<n>` line the worker writes into the PR body it
+# owns. Empty renders nothing, so a brief without one is unchanged.
+# fm_closes_valid refuses it outside a no-mistakes ship on no forge binding.
 # Callers of the gate are bin/fm-crew-state.sh (current-state done),
 # bin/fm-pr-check.sh (PR registration), and bin/fm-inactive-reconcile.sh
 # (secondmate ledger-first publish of a child done). A ship `done:` is not
@@ -243,17 +252,26 @@ fm_pr_text_valid() {  # <pr> <mode> <forge> <caller>
   return 0
 }
 
-# Generic prefix for a new ship whose project registers no branch= override
-# and whose caller omits --branch-prefix. Intake still passes a task-appropriate
-# semantic prefix (AGENTS.md section 7); this is only the fallback.
-fm_default_ship_branch_prefix() {
-  printf '%s\n' 'chore/'
-}
-
-# Ship branch for a record or brief created before the branch was recorded, and
-# for resume, landing, and cleanup when branch= is absent. New tasks do not use it.
-fm_legacy_ship_branch() {  # <task-id>
-  printf '%s\n' "fm/$1"
+# Closed-set gate for the linked issue a task closes. Only a no-mistakes ship
+# with no forge binding passes `--closes` to a pipeline whose pull request
+# GitHub can link; every other delivery has no run to carry it.
+fm_closes_valid() {  # <issue> <mode> <forge> <caller>
+  local closes=$1 mode=$2 forge=$3 caller=$4
+  [ -n "$closes" ] || return 0
+  case "$closes" in
+    0* | *[!0-9]*)
+      echo "error: $caller: closes '$closes' is not a positive issue number" >&2
+      return 1 ;;
+  esac
+  if [ "$mode" != no-mistakes ]; then
+    echo "error: $caller: a linked issue is carried by the no-mistakes pipeline only, not mode=$mode" >&2
+    return 1
+  fi
+  if [ "$forge" != none ]; then
+    echo "error: $caller: a linked issue is supported on a GitHub-style forge with no forge binding only, not forge=$forge" >&2
+    return 1
+  fi
+  return 0
 }
 
 # The task branch prefix: <branch> with its trailing <task-id> removed, or
@@ -565,103 +583,20 @@ If you deliberately keep the PR a draft, append \`paused [at=<epoch>]: {why the 
 EOF
 }
 
-# The home config directory these renders read. It is the same resolution
-# fm_nm_driving_block below uses for config/wait-no-turns, so one home flag
-# never resolves against two different directories.
-fm_dod_config_dir() {
-  printf '%s\n' "${CONFIG:-${FM_CONFIG_OVERRIDE:-${FM_HOME:-}/config}}"
-}
-
-# 0 when this home opted into the draft-first landing flow. docs/configuration.md
-# owns the flag, its scope, and how it interacts with a project's posture;
-# rendering only, so tests set FM_HOME to a fixture home and the absent flag is
-# the historical contract everywhere else.
-fm_dod_draft_first_enabled() {
-  [ -e "$(fm_dod_config_dir)/draft-first-landing" ]
-}
-
-# The draft-first contract for a publishing task on a pull-request forge.
-# Two stages, because the captain reviews the diff before paying for review:
-# one draft pull request and a declared landing wait, then exactly one
-# no-mistakes run for the head that approval names, then that same pull request
-# marked ready. The run is the ordinary full pipeline - it owns review, fixes,
-# tests, documentation, lint, push, pull request, and CI - because the pull
-# request it publishes already exists: no-mistakes reuses the branch's open
-# pull request rather than opening a second one, so this flow never asks the
-# worker to skip a pipeline step and never moves a pipeline step into a manual
-# loop. `--skip` is absent here deliberately; the only owned difference from
-# the ordinary contract is when the flow starts and that the pull request stays
-# a draft until the run has passed.
-# The launch flags bind one run to one head: no-mistakes binds a run to
-# (repository, branch, --launch-nonce), so repeating the same approval for the
-# same head reuses that run rather than starting a second, while a new head is
-# a new generation that must be validated on its own. A deliberate new run at
-# the same head is `no-mistakes rerun`, which is a new run by design.
-# Callers are fm_dod_block only, which has already validated mode, forge, base,
-# and the pr=manual binding, and which renders this only for the default
-# pr=auto posture on a pull-request forge.
-fm_dod_draft_first_block() {  # <mode> <branch> <forge-cli> <draft-hold> <draft-check> <contract-suffix> <nm-base> <pr-base>
-  local mode=$1 branch=$2 forge_cli=$3 draft_hold=$4 draft_check=$5
-  local suffix=$6 nm_base=$7 pr_base=$8
-  cat <<EOF
-# Definition of done
-Delivery contract: mode=$mode$suffix
-Ship branch: $branch
-This task ships **draft-first**: one draft pull request goes up for the captain's review before any validation spend, and the captain's landing approval buys exactly one no-mistakes run.
-The task is complete only when committed on your branch.
-
-## First handoff: one draft pull request, no validation
-When the work is implemented, committed, and pushed, publish the draft and stop there.
-1. Find the pull request for your branch first (\`$forge_cli pr list --head $branch\`).
-   When one already exists, push and update that same pull request; never open a second one for the same work, not even after a rename or a rebase.
-   Otherwise open it with \`$forge_cli pr create --draft\`$pr_base.
-2. Write the title and body yourself, matching the project's recent merged pull requests and its contribution guide, in plain English for a reviewer who lacks your context, with no direct address, and keeping any issue reference the captain's intent names.
-   The pipeline owns the final published title and body on its own run; yours is what the captain reviews first.
-3. Read the pull request back from the forge and confirm it is a draft $draft_hold
-4. Later commits and reviewer feedback are ordinary pushes to that same branch: they update the draft and start no pipeline run at all.
-   The repository's own CI may still run on a draft push; that is the project's workflow, not this pipeline.
-5. Declare the landing wait and stop:
-   \`needs-decision [at=<epoch>] [key=landing-approval]: draft PR {url} ready for review - landing approval starts final validation\`
-   Name the draft's full URL exactly as the forge printed it.
-   Do not run /no-mistakes, do not mark the pull request ready, and never merge it at this stage.
-
-## After landing approval: exactly one validation run, then the same pull request ready
-${nm_base}When firstmate relays the captain's landing approval, validate the current head, once.
-If the captain asked for changes instead, make them, push them to the same draft, and declare the landing wait again.
-1. Commit or push anything still local first: the run validates the head this pull request will land, and nothing may stay uncommitted in this copy.
-   Run \`no-mistakes doctor\`; if it reports the repo is not initialized here, run \`no-mistakes init\`.
-2. Drive ONE run for this head with
-   \`no-mistakes axi run --intent-file <path> --launch-nonce \$(git rev-parse HEAD) --validation-generation \$(git rev-parse HEAD)\`
-   The intent file carries exactly the captain's intent text the driving rules below describe, written under the scratch location rule 2 names.
-   Both launch values are this copy's HEAD: that identity is what makes one approval start one run, so repeating the same approval for the same head reuses the existing run instead of starting a second, and a new commit is a new head that needs its own run.
-   Never pass a different nonce for the same head; a run that ended failed or aborted at a head you must validate again is redone with \`no-mistakes rerun\`, which is a new run by design.
-   This is the ordinary pipeline: pass no \`--skip\`, and drive it exactly as the rules below say.
-EOF
-  fm_nm_driving_block none
-  cat <<EOF
-
-3. The pipeline publishes through this same pull request.
-   It discovers the branch's open pull request and updates that one instead of opening another, so never open a second one yourself; if a run reports a different pull request than your draft, stop and append \`blocked\` naming both URLs rather than proceeding.
-4. Only when the run's outcome is passed, passed-with-skips, or passed-with-override and its drive call has reported the green CI return point may this pull request become ready.
-   For any other outcome it stays a draft: leave it alone and keep driving the run under the rules above, because the pipeline owns the fixes and the CI repair.
-   A run whose \`no-mistakes axi status\` reports \`branch_sync.next_action.code\` as \`recover_custody\` is unfinished: run the exact command that status prints first, and never mark a draft ready on an unvalidated or unrecovered head.
-5. Mark THIS pull request ready for review; never open a second, formal one:
-   \`$forge_cli pr ready <number>\`
-   If the pipeline already left it ready, confirm that state instead of marking it again.
-6. Read the pull request back and confirm it is not a draft $draft_check
-   A draft cannot be merged, so a done report on one leaves the merge unasked.
-7. Append \`done [at=<epoch>]: PR {url} checks green\` and stop. You are finished.
-That CI-ready \`done:\` is accepted only when this copy's HEAD - your latest commit - is one the run pushed, so commit nothing after the run.
-It authorizes no merge: the configured merge authority decides that on this same pull request.
-EOF
-}
-
-fm_dod_block() {  # <mode> <task-id> [branch] [<forge>] [<base>] [<consent>] [<pr>]
-  local mode=$1 id=$2 forge=${4:-none} base=${5:-} consent=${6:-} pr=${7:-auto}
-  local branch=${3:-$(fm_default_ship_branch_prefix)$id} pr_base='' nm_base='' base_q contract_forge='' contract_consent='' forge_cli=gh-axi draft_check draft_hold adapterpter
+fm_dod_block() {  # <mode> <task-id> [branch] [<forge>] [<base>] [<consent>] [<pr>] [<closes>]
+  local mode=$1 id=$2 forge=${4:-none} base=${5:-} consent=${6:-} pr=${7:-auto} closes=${8:-}
+  local branch=${3:-fm/$id} pr_base='' nm_base='' nm_closes='' nm_closes_manual='' contract_closes='' base_q contract_forge='' contract_consent='' forge_cli=gh-axi draft_check adapter
   fm_forge_valid_for_mode "$forge" "$mode" fm_dod_block || return 1
   fm_base_branch_valid "$base" "$mode" "$forge" fm_dod_block || return 1
   fm_pr_text_valid "$pr" "$mode" "$forge" fm_dod_block || return 1
+  fm_closes_valid "$closes" "$mode" "$forge" fm_dod_block || return 1
+  if [ -n "$closes" ]; then
+    contract_closes=" closes=$closes"
+    nm_closes="This task closes issue #$closes: pass \`--closes $closes\` on every \`no-mistakes axi run\` that starts a run, including a new run after a failed or cancelled one, because a run started without it drops the closing reference from the PR body.
+"
+    nm_closes_manual="This task closes issue #$closes: put a plain \`Closes #$closes\` line in the PR body you write, because the skipped \`pr\` step writes no closing reference.
+"
+  fi
   if [ -n "$consent" ]; then
     if [ "$mode" = local-only ]; then
       echo "error: fm_dod_block: upstream consent authorizes a publication that local-only never performs; drop it" >&2
@@ -807,18 +742,18 @@ EOF
       if [ "$pr" = manual ]; then
         [ -z "$nm_base" ] || nm_base="This task's base branch is \`$base\`, not the repository default: pass \`--base-branch $base_q\` on every \`no-mistakes axi run\` that starts a run, so the pipeline rebases onto that branch, and open the PR against it with \`--base $base_q\`.
 "
-        fm_dod_manual_pr_block "$branch" "$forge_cli" "$draft_check" "$contract_forge$contract_consent" "$nm_base" "$pr_base"
+        fm_dod_manual_pr_block "$branch" "$forge_cli" "$draft_check" "$contract_forge$contract_consent$contract_closes" "$nm_base$nm_closes_manual" "$pr_base"
         return
       fi
       cat <<EOF
 # Definition of done
-Delivery contract: mode=no-mistakes$contract_forge$contract_consent
+Delivery contract: mode=no-mistakes$contract_forge$contract_consent$contract_closes
 Ship branch: $branch
 The task is complete only when committed on your branch.
 When you believe it is complete, append \`done [at=<epoch>]: {summary}\` to the status file and stop.
 Firstmate will then instruct you to run /no-mistakes to validate and ship a PR.
 That first \`done:\` is the handoff that starts the pipeline, which owns the push; it is not a request to push from this copy.
-${nm_base}
+${nm_base}${nm_closes}
 EOF
       fm_nm_driving_block "$forge"
       cat <<EOF
