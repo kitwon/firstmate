@@ -7,7 +7,10 @@
 #   fm-prove-it-works.sh init <task-id> --project <project> --project-dir <dir> [--checklist-timing <after_request|pre_request>]
 #   fm-prove-it-works.sh request <task-id> --pr-url <url> --worktree <dir> [--submission-id <id>]
 #   fm-prove-it-works.sh assign-reviewer <task-id> --reviewer-id <reviewer-id>
+#   fm-prove-it-works.sh deliver <task-id> --direction <to-reviewer|to-implementer> --generation <N> [--message <text> | --message-file <path>]
+#   fm-prove-it-works.sh reconcile <task-id>
 #   fm-prove-it-works.sh verdict <task-id> --generation <N> --reviewer-id <reviewer-id> --outcome <pass|fail|blocked|inconclusive> [--failed-stages <s1,s2,...>] [--verification-file <path>]
+#   fm-prove-it-works.sh watch-pipelines <task-id> [--generation <N>] [--worktree <dir>]
 #   fm-prove-it-works.sh check-ready <task-id> [--worktree <dir>]
 #   fm-prove-it-works.sh status <task-id>
 set -eu
@@ -23,7 +26,7 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 . "$SCRIPT_DIR/fm-prove-it-works-lib.sh"
 
 usage() {
-  sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
 }
 
 PIW_LOCK=
@@ -63,6 +66,42 @@ piw_resolve_commit_in_wt() {  # <wt> <hash>
   fi
   fm_pr_head_valid "$h" && { printf '%s\n' "$h"; return 0; }
   return 1
+}
+
+# Watch one native PR pipeline selector via `bitbucket-axi pr watch`, then
+# recheck the returned selector and full commit hash against the frozen candidate.
+piw_watch_and_verify_selector() {  # <pr-num> <repo> <selector> <frozen-src> <timeout-secs> [<wt>]
+  local pr_num=$1 repo=$2 sel=$3 frozen_src=$4 timeout_secs=$5 wt=${6:-}
+  local watch_json ret_sel ret_sha ret_full ret_state ret_result
+  if ! watch_json=$(fm_run_timed "$timeout_secs" bitbucket-axi pr watch "$pr_num" --selector "$sel" -R "$repo" --json 2>/dev/null) || [ -z "$watch_json" ]; then
+    printf 'pr watch failed or timed out for selector %s\n' "$sel"
+    return 1
+  fi
+  ret_sel=$(printf '%s' "$watch_json" | jq -r '.selector.pattern // .selector.name // .target.selector.pattern // .target.selector.name // ""' 2>/dev/null || true)
+  ret_sha=$(printf '%s' "$watch_json" | jq -r '.commit.hash // .target.commit.hash // .head // ""' 2>/dev/null || true)
+  ret_state=$(printf '%s' "$watch_json" | jq -r '.state.name // .state // ""' 2>/dev/null || true)
+  ret_result=$(printf '%s' "$watch_json" | jq -r '.state.result.name // .result // ""' 2>/dev/null || true)
+  if [ "$ret_sel" != "$sel" ]; then
+    printf 'pr watch returned selector %s, expected %s\n' "${ret_sel:-none}" "$sel"
+    return 1
+  fi
+  ret_full=$(piw_resolve_commit_in_wt "$wt" "$ret_sha" 2>/dev/null || printf '%s' "$ret_sha")
+  if [ -z "$ret_full" ] || { [ "$ret_full" != "$frozen_src" ] && [[ "$frozen_src" != "$ret_full"* || "${#ret_full}" -lt 12 ]]; }; then
+    printf 'pr watch followed moved head %s != frozen %s for selector %s\n' "${ret_full:-none}" "$frozen_src" "$sel"
+    return 1
+  fi
+  if [ "$ret_state" != COMPLETED ] || [ "$ret_result" != SUCCESSFUL ]; then
+    printf 'pr watch selector %s on %s is %s/%s\n' "$sel" "$frozen_src" "${ret_state:-UNKNOWN}" "${ret_result:-UNKNOWN}"
+    return 1
+  fi
+  return 0
+}
+
+piw_send_saved_delivery() {  # <target-id> <message>
+  local target_id=$1 msg=$2
+  [ "${FM_PIW_DELIVER_DRY_FAIL:-0}" != 1 ] || return 1
+  FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" FM_CONFIG_OVERRIDE="$CONFIG" \
+    "$SCRIPT_DIR/fm-send.sh" "fm-$target_id" "$msg" >/dev/null
 }
 
 cmd=${1:-}
@@ -128,6 +167,8 @@ case "$cmd" in
         project_dir: $project_dir,
         policy: $policy,
         reviewer_task_id: "",
+        pending_delivery: null,
+        delivery_history: [],
         current_generation: 0,
         approved_generation: null,
         ready: false,
@@ -335,6 +376,173 @@ case "$cmd" in
       .reviewer_task_id = $r | .updated_at = $now')
     piw_write_state "$state_file" "$updated"
     printf '%s\n' "$updated"
+    ;;
+  deliver)
+    id=${1:-}
+    [ -n "$id" ] || { usage; exit 1; }
+    fm_pr_task_id_valid "$id" || { echo "error: invalid task id '$id'" >&2; exit 1; }
+    shift
+    direction=
+    gen=
+    message=
+    message_file=
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --direction) direction=${2:-}; shift 2 ;;
+        --generation) gen=${2:-}; shift 2 ;;
+        --message) message=${2:-}; shift 2 ;;
+        --message-file) message_file=${2:-}; shift 2 ;;
+        *) echo "error: unknown flag '$1'" >&2; exit 1 ;;
+      esac
+    done
+    case "$direction" in
+      to-reviewer|to-implementer) ;;
+      *) echo "error: --direction must be to-reviewer or to-implementer" >&2; exit 1 ;;
+    esac
+    case "$gen" in ''|*[!0-9]*) echo "error: --generation must be a positive integer" >&2; exit 1 ;; esac
+    if [ -n "$message_file" ]; then
+      [ -r "$message_file" ] || { echo "error: unreadable --message-file '$message_file'" >&2; exit 1; }
+      message=$(cat "$message_file")
+    fi
+
+    piw_acquire_lock "$id"
+    state_file=$(fm_piw_state_path "$STATE" "$id")
+    [ -f "$state_file" ] || { echo "error: review state not initialized for '$id'" >&2; exit 1; }
+    state_json=$(cat "$state_file")
+
+    # If a matching undelivered record already exists, replay the exact saved message.
+    pend_delivered=$(printf '%s' "$state_json" | jq -r 'if .pending_delivery == null then true else .pending_delivery.delivered end')
+    pend_dir=$(printf '%s' "$state_json" | jq -r '.pending_delivery.direction // ""')
+    pend_gen=$(printf '%s' "$state_json" | jq -r '.pending_delivery.generation // 0')
+    if [ "$pend_delivered" = false ]; then
+      if [ "$pend_dir" != "$direction" ] || [ "$pend_gen" != "$gen" ]; then
+        echo "error: pending undelivered message exists ($pend_dir gen=$pend_gen); run reconcile first" >&2
+        exit 1
+      fi
+      target_id=$(printf '%s' "$state_json" | jq -r '.pending_delivery.target_id')
+      saved_msg=$(printf '%s' "$state_json" | jq -r '.pending_delivery.message')
+      delivery_id=$(printf '%s' "$state_json" | jq -r '.pending_delivery.delivery_id')
+      replayed=true
+    else
+      [ -n "$message" ] || { echo "error: --message or --message-file is required" >&2; exit 1; }
+      if [ "$direction" = to-reviewer ]; then
+        target_id=$(printf '%s' "$state_json" | jq -r '.reviewer_task_id')
+      else
+        target_id=$(printf '%s' "$state_json" | jq -r '.author_task_id')
+      fi
+      [ -n "$target_id" ] || { echo "error: no target worker assigned for direction $direction" >&2; exit 1; }
+      delivery_id="$id:$direction:gen-$gen:$(fm_piw_sha256_text "$message")"
+      saved_msg=$message
+      replayed=false
+      now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+      state_json=$(printf '%s' "$state_json" | jq -c \
+        --arg did "$delivery_id" \
+        --arg dir "$direction" \
+        --argjson gn "$gen" \
+        --arg tid "$target_id" \
+        --arg msg "$saved_msg" \
+        --arg now "$now" '
+        .pending_delivery = {
+          delivery_id: $did,
+          direction: $dir,
+          generation: $gn,
+          target_id: $tid,
+          message: $msg,
+          delivered: false,
+          saved_at: $now
+        }
+        | .updated_at = $now')
+      piw_write_state "$state_file" "$state_json"
+    fi
+
+    if ! piw_send_saved_delivery "$target_id" "$saved_msg"; then
+      echo "error: delivery failed after saving record ($delivery_id); run reconcile to retry exact message" >&2
+      exit 1
+    fi
+    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    updated=$(printf '%s' "$state_json" | jq -c --arg now "$now" '
+      .pending_delivery.delivered = true
+      | .pending_delivery.delivered_at = $now
+      | .delivery_history += [.pending_delivery]
+      | .updated_at = $now')
+    piw_write_state "$state_file" "$updated"
+    jq -cn --arg did "$delivery_id" --arg tid "$target_id" --argjson rep "$replayed" '
+      {delivery_id: $did, target_id: $tid, delivered: true, replayed: $rep}'
+    ;;
+  reconcile)
+    id=${1:-}
+    [ -n "$id" ] || { usage; exit 1; }
+    fm_pr_task_id_valid "$id" || { echo "error: invalid task id '$id'" >&2; exit 1; }
+    piw_acquire_lock "$id"
+    state_file=$(fm_piw_state_path "$STATE" "$id")
+    [ -f "$state_file" ] || { echo "error: review state not initialized for '$id'" >&2; exit 1; }
+    state_json=$(cat "$state_file")
+    pend_delivered=$(printf '%s' "$state_json" | jq -r 'if .pending_delivery == null then true else .pending_delivery.delivered end')
+    if [ "$pend_delivered" != false ]; then
+      jq -cn '{reconciled: false, delivered: true}'
+      exit 0
+    fi
+    target_id=$(printf '%s' "$state_json" | jq -r '.pending_delivery.target_id')
+    saved_msg=$(printf '%s' "$state_json" | jq -r '.pending_delivery.message')
+    delivery_id=$(printf '%s' "$state_json" | jq -r '.pending_delivery.delivery_id')
+    if ! piw_send_saved_delivery "$target_id" "$saved_msg"; then
+      echo "error: reconcile delivery failed for $delivery_id" >&2
+      exit 1
+    fi
+    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    updated=$(printf '%s' "$state_json" | jq -c --arg now "$now" '
+      .pending_delivery.delivered = true
+      | .pending_delivery.delivered_at = $now
+      | .delivery_history += [.pending_delivery]
+      | .updated_at = $now')
+    piw_write_state "$state_file" "$updated"
+    jq -cn --arg did "$delivery_id" --arg tid "$target_id" '
+      {reconciled: true, delivery_id: $did, target_id: $tid, delivered: true}'
+    ;;
+  watch-pipelines)
+    id=${1:-}
+    [ -n "$id" ] || { usage; exit 1; }
+    fm_pr_task_id_valid "$id" || { echo "error: invalid task id '$id'" >&2; exit 1; }
+    shift
+    gen=
+    wt=
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --generation) gen=${2:-}; shift 2 ;;
+        --worktree) wt=${2:-}; shift 2 ;;
+        *) echo "error: unknown flag '$1'" >&2; exit 1 ;;
+      esac
+    done
+    state_file=$(fm_piw_state_path "$STATE" "$id")
+    [ -f "$state_file" ] || { echo "error: review state not initialized for '$id'" >&2; exit 1; }
+    state_json=$(cat "$state_file")
+    [ -n "$gen" ] || gen=$(printf '%s' "$state_json" | jq -r '.current_generation')
+    [ "$gen" -ge 1 ] || { echo "error: no generation recorded for '$id'" >&2; exit 1; }
+    gen_json=$(printf '%s' "$state_json" | jq -c --arg g "$gen" '.generations[$g]')
+    pr_url=$(printf '%s' "$gen_json" | jq -r '.pr_url')
+    fm_pr_url_parse "$pr_url" || { echo "error: invalid PR URL '$pr_url'" >&2; exit 1; }
+    frozen_src=$(printf '%s' "$gen_json" | jq -r '.source_commit')
+    watch_timeout=$(printf '%s' "$state_json" | jq -r '.policy.timeouts.pipeline_register_seconds // 60')
+    req_selectors=$(printf '%s' "$state_json" | jq -r '.policy.required_selectors[]')
+    ai_mode=$(printf '%s' "$state_json" | jq -r '.policy.ai_review.mode')
+    sig_type=$(printf '%s' "$state_json" | jq -r '.policy.ai_review.completion_signal.type // ""')
+    sig_selector=$(printf '%s' "$state_json" | jq -r '.policy.ai_review.completion_signal.selector // ""')
+    while IFS= read -r sel; do
+      [ -n "$sel" ] || continue
+      if ! err=$(piw_watch_and_verify_selector "$FM_PR_NUMBER" "$FM_PR_PATH" "$sel" "$frozen_src" "$watch_timeout" "$wt"); then
+        echo "error: $err" >&2
+        exit 1
+      fi
+    done <<EOF
+$req_selectors
+EOF
+    if [ "$ai_mode" = bot ] && [ "$sig_type" = pipeline_selector ] && [ -n "$sig_selector" ]; then
+      if ! err=$(piw_watch_and_verify_selector "$FM_PR_NUMBER" "$FM_PR_PATH" "$sig_selector" "$frozen_src" "$watch_timeout" "$wt"); then
+        echo "error: $err" >&2
+        exit 1
+      fi
+    fi
+    jq -cn --argjson gn "$gen" --arg sha "$frozen_src" '{watched: true, generation: $gn, source_commit: $sha}'
     ;;
   verdict)
     id=${1:-}
@@ -546,8 +754,25 @@ case "$cmd" in
       ai_mode=$(printf '%s' "$state_json" | jq -r '.policy.ai_review.mode')
       sig_type=$(printf '%s' "$state_json" | jq -r '.policy.ai_review.completion_signal.type // ""')
       sig_selector=$(printf '%s' "$state_json" | jq -r '.policy.ai_review.completion_signal.selector // ""')
+      watch_timeout=$(printf '%s' "$state_json" | jq -r '.policy.timeouts.pipeline_register_seconds // 60')
+      pr_help_watch=$(bitbucket-axi pr --help 2>&1 || true)
 
       if [ -n "$req_selectors" ] || { [ "$ai_mode" = bot ] && [ "$sig_type" = pipeline_selector ]; }; then
+        if printf '%s' "$pr_help_watch" | grep -q 'watch'; then
+          while IFS= read -r sel; do
+            [ -n "$sel" ] || continue
+            if ! watch_err=$(piw_watch_and_verify_selector "$FM_PR_NUMBER" "$FM_PR_PATH" "$sel" "$frozen_src" "$watch_timeout" "$wt"); then
+              reasons+=("$watch_err")
+            fi
+          done <<EOF
+$req_selectors
+EOF
+          if [ "$ai_mode" = bot ] && [ "$sig_type" = pipeline_selector ] && [ -n "$sig_selector" ]; then
+            if ! watch_err=$(piw_watch_and_verify_selector "$FM_PR_NUMBER" "$FM_PR_PATH" "$sig_selector" "$frozen_src" "$watch_timeout" "$wt"); then
+              reasons+=("$watch_err")
+            fi
+          fi
+        fi
         if ! pipes_json=$(bitbucket-axi api "/repositories/$FM_PR_PATH/pullrequests/$FM_PR_NUMBER/pipelines" --json 2>/dev/null) || [ -z "$pipes_json" ]; then
           reasons+=("cannot read PR pipelines for $pr_url")
         else

@@ -124,6 +124,22 @@ case "\$cmd" in
       list) echo "42, Widget fix"; exit 0 ;;
       view) cat "\$MOCK_STATE/pr_body"; exit 0 ;;
       comments) cat "\$MOCK_STATE/comments"; exit 0 ;;
+      watch)
+        sel=
+        shift 2
+        while [ "\$#" -gt 0 ]; do
+          case "\$1" in
+            --selector) sel=\${2:-}; shift 2 ;;
+            *) shift ;;
+          esac
+        done
+        if [ -f "\$MOCK_STATE/watch_override" ]; then
+          cat "\$MOCK_STATE/watch_override"
+        else
+          jq -cn --arg sel "\$sel" --arg sha "\$(cat "\$MOCK_STATE/pr_src")" \
+            '{selector:{pattern:\$sel},commit:{hash:\$sha},state:{name:"COMPLETED",result:{name:"SUCCESSFUL"}}}'
+        fi
+        exit 0 ;;
     esac
     exit 1 ;;
 esac
@@ -276,6 +292,50 @@ jq -cn '[
   {id: 101, user:{username:"ai-reviewer-bot"}, content:{raw:"Null check missing"}, resolved:false},
   {id: 102, parent:{id:101}, user:{username:"dev"}, content:{raw:"Guarded by upstream validator"}}
 ]' > "$BB_MOCK_STATE/comments"
+
+# Native pr watch must reject a moved head
+jq -cn '{selector:{pattern:"test"},commit:{hash:"0000000000000000000000000000000000000000"},state:{name:"COMPLETED",result:{name:"SUCCESSFUL"}}}' > "$BB_MOCK_STATE/watch_override"
+! bash "$ROOT/bin/fm-prove-it-works.sh" watch-pipelines piw-1 --worktree "$WT" >/dev/null 2>&1 || fail "pr watch returning moved head must be refused"
+rm -f "$BB_MOCK_STATE/watch_override"
+bash "$ROOT/bin/fm-prove-it-works.sh" watch-pipelines piw-1 --worktree "$WT" >/dev/null
+
+# Direct worker-to-worker delivery + same-message replay after interruption
+# Exercise against a real guarded Herdr lab session when herdr is available.
+if command -v herdr >/dev/null 2>&1; then
+  HERDR_LAB_HELPER="$ROOT/bin/fm-herdr-lab.sh"
+  HERDR_LAB_SESSION=$("$HERDR_LAB_HELPER" name piw-life)
+  herdr_cleanup() {
+    "$HERDR_LAB_HELPER" teardown "$HERDR_LAB_SESSION" >/dev/null 2>&1 || true
+    rm -rf -- "$TMP"
+  }
+  trap herdr_cleanup EXIT
+  "$HERDR_LAB_HELPER" provision "$HERDR_LAB_SESSION" >/dev/null
+  LAB_PANE_ID=$("$HERDR_LAB_HELPER" run "$HERDR_LAB_SESSION" pane list --json 2>/dev/null | jq -r '(if type == "array" then .[0].id else .panes[0].id end) // ""' || true)
+  if [ -z "$LAB_PANE_ID" ]; then
+    LAB_PANE_ID=$("$HERDR_LAB_HELPER" run "$HERDR_LAB_SESSION" pane list 2>/dev/null | awk 'NR==1{print $1}' || true)
+  fi
+  [ -n "$LAB_PANE_ID" ] || fail "guarded Herdr lab returned no pane id"
+  mkdir -p "$STATE/piw-1.inbox" "$STATE/rev-1.inbox"
+  printf 'kind=ship\nproject=%s\nworktree=%s\nharness=codex\nbackend=herdr\nwindow=%s:%s\nherdr_session=%s\nherdr_pane_id=%s\n' \
+    "$PROJ_DIR" "$WT" "$HERDR_LAB_SESSION" "$LAB_PANE_ID" "$HERDR_LAB_SESSION" "$LAB_PANE_ID" > "$STATE/piw-1.meta"
+  printf 'kind=scout\nproject=%s\nworktree=%s\nharness=codex\nbackend=herdr\nwindow=%s:%s\nherdr_session=%s\nherdr_pane_id=%s\n' \
+    "$PROJ_DIR" "$TMP/rev-wt" "$HERDR_LAB_SESSION" "$LAB_PANE_ID" "$HERDR_LAB_SESSION" "$LAB_PANE_ID" > "$STATE/rev-1.meta"
+  chmod 600 "$STATE/piw-1.meta" "$STATE/rev-1.meta"
+
+  ! FM_PIW_DELIVER_DRY_FAIL=1 bash "$ROOT/bin/fm-prove-it-works.sh" deliver piw-1 --direction to-implementer --generation 1 --message "Finding F1: guard null" >/dev/null 2>&1 || fail "simulated delivery failure must exit non-zero"
+  rec_out=$(bash "$ROOT/bin/fm-prove-it-works.sh" reconcile piw-1)
+  [ "$(printf '%s' "$rec_out" | jq -r '.reconciled')" = true ] || fail "reconcile must report reconciled=true"
+  grep -q 'Finding F1: guard null' "$STATE/piw-1.inbox"/*.msg || fail "reconciled message must land in implementer inbox"
+
+  del_rev=$(bash "$ROOT/bin/fm-prove-it-works.sh" deliver piw-1 --direction to-reviewer --generation 2 --message "Resubmission gen 2")
+  [ "$(printf '%s' "$del_rev" | jq -r '.delivered')" = true ] || fail "direct delivery to reviewer must succeed"
+  grep -q 'Resubmission gen 2' "$STATE/rev-1.inbox"/*.msg || fail "resubmission must land in reviewer inbox"
+
+  "$HERDR_LAB_HELPER" teardown "$HERDR_LAB_SESSION" >/dev/null
+  trap 'rm -rf -- "$TMP"' EXIT
+  pass "Scenario 8: guarded Herdr lab direct worker-to-worker delivery and same-message replay work"
+fi
+
 ready_out=$(bash "$ROOT/bin/fm-prove-it-works.sh" check-ready piw-1 --worktree "$WT")
 [ "$(printf '%s' "$ready_out" | jq -r '.ready')" = true ] || fail "expected ready=true, got $ready_out"
 

@@ -853,8 +853,8 @@ The task is complete only when committed on your branch.
 1. Invoke \`principle-prove-it-works\` for real-artifact inspection and \`pr\` for the pull request body from its current template.
 2. Exercise the real change, record initial evidence in \`data/$id/result.md\`, and when \`pre_request\` is specified in your spec, execute the full acceptance checklist before requesting review.
 3. Push a clean commit on \`$branch\`, open or update your Bitbucket PR using \`bitbucket-axi\`$pr_base, read the written description back via \`bitbucket-axi pr view <id> --full\`, check required pipelines, and fix or reply on known bot findings.
-4. Request review by appending \`done [at=<epoch>]: review requested for PR {url}\` (full \`https://bitbucket.org/<workspace>/<repo>/pull-requests/<id>\` URL) to the status file and stopping.
-5. Firstmate assigns an independent reviewer (\`knock-off\`) and routes any consolidated findings to your steering inbox. Remediate findings or reply on bot threads, push a clean commit, update the PR, and request review again with \`done [at=<epoch>]: review requested for PR {url}\`.
+4. Request initial review by appending \`done [at=<epoch>]: review requested for PR {url}\` (full \`https://bitbucket.org/<workspace>/<repo>/pull-requests/<id>\` URL) to the status file and stopping.
+5. Firstmate assigns one independent reviewer (\`knock-off\`). Routine findings from the reviewer arrive directly in your steering inbox; after remediating or replying on bot threads and pushing a clean commit, deliver your resubmission directly to the assigned reviewer's steering inbox via \`bin/fm-prove-it-works.sh request\` and \`deliver --direction to-reviewer\` (and escalate to Firstmate only on a genuine blocker or exhausted round limit).
 Do NOT run /no-mistakes and do NOT merge the PR. Once Firstmate confirms readiness, an authorized human lands the PR manually on Bitbucket.
 EOF
       ;;

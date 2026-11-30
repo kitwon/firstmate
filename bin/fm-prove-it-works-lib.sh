@@ -10,6 +10,8 @@ _FM_PIW_LIB_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=
 . "$_FM_PIW_LIB_DIR/fm-pr-lib.sh"
 # shellcheck source=bin/fm-wake-lib.sh
 . "$_FM_PIW_LIB_DIR/fm-wake-lib.sh"
+# shellcheck source=bin/fm-timeout-lib.sh
+. "$_FM_PIW_LIB_DIR/fm-timeout-lib.sh"
 
 fm_piw_sha256_file() {  # <path>
   [ -f "$1" ] || { printf '\n'; return 1; }
@@ -208,6 +210,12 @@ fm_piw_check_bitbucket_cli() {  # <repository> [<role>]
     *--full*) ;;
     *)
       echo "blocked: installed bitbucket-axi lacks 'pr view --full'; upgrade bitbucket-axi on this host" >&2
+      return 1 ;;
+  esac
+  case "$help_pr" in
+    *watch*) ;;
+    *)
+      echo "blocked: installed bitbucket-axi lacks 'pr watch'; upgrade bitbucket-axi on this host" >&2
       return 1 ;;
   esac
   if [ "$role" = implementer ]; then
