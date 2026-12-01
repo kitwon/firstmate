@@ -23,19 +23,23 @@ Pass the resolved policy JSON to the assigned workers in `## Firstmate spec`.
 ## Review requests and direct worker-to-worker rounds
 
 When the implementation worker reports `done: review requested for PR <url>`, run `bin/fm-prove-it-works.sh request <task-id> --pr-url <url> --worktree <worktree>`.
-That command verifies a clean local revision matching the remote Bitbucket PR source, snapshots `data/<task-id>/result.md` and the full PR description, and returns the generation number.
-For the first generation (`needs_reviewer_assign: true`), run `bin/fm-prove-it-works.sh preflight <project> --project-dir <dir> --role reviewer` and spawn one fresh independent reviewer with `knock-off` and `pr`, then bind it with `bin/fm-prove-it-works.sh assign-reviewer <task-id> --reviewer-id <reviewer-id>`.
+The request returns the absolute shared `result_file`, immutable `evidence_snapshot`, `generation`, and `fingerprint` for the exact candidate.
+For the first generation (`needs_reviewer_assign: true`), run `bin/fm-prove-it-works.sh preflight <project> --project-dir <dir> --role reviewer`, spawn one fresh independent reviewer, and bind it with `bin/fm-prove-it-works.sh assign-reviewer <task-id> --reviewer-id <reviewer-id>`.
+Use the request’s `reviewer_invocation` to open `/go-pikachu` with the same absolute path the implementer used.
+Pass the request metadata and assigned reviewer ID, and confirm the saved request and assignment to the implementer so the default `after_request` checklist can proceed.
 After initial assignment, routine findings (`deliver --direction to-implementer`) and resubmissions (`request` followed by `deliver --direction to-reviewer`) flow directly between workers through the existing durable steering inbox (`bin/fm-send.sh`).
 If a review record is saved before delivery completes, run `bin/fm-prove-it-works.sh reconcile <task-id>` to retry the exact same saved message.
 If the original reviewer cannot resume after a restart, restore the independent reviewer role from the durable artifacts and rebind it with `assign-reviewer`.
-The reviewer never edits implementation files, pushes, edits the PR, or merges; it writes its independent `data/<task-id>/verification.md` and records `pass`, `fail`, `blocked`, or `inconclusive` with the generation number and failed stages.
+The reviewer uses `knock-off` to check the submitted snapshot and actual artifacts against the intent and feature, and requires completed acceptance evidence before passing.
+The reviewer appends findings and the verdict under `## Reviewer verdict` in the shared artifact, preserving the implementation evidence and earlier verdicts.
+Review implementation files and Bitbucket read-only.
 
 ## Verdicts, rounds, and readiness
 
-Record every reviewer verdict with `bin/fm-prove-it-works.sh verdict <task-id> --generation <N> --reviewer-id <reviewer-id> --outcome <pass|fail|blocked|inconclusive> [--failed-stages <stages>]`.
+Use `bin/fm-prove-it-works.sh --help` for the append format and command that records a verdict against its generation and fingerprint.
 Stale verdicts for earlier generations are recorded as historical evidence only and never alter readiness.
 When a `fail` verdict arrives, the reviewer sends one consolidated set of actionable findings directly to the implementer unless `escalated` is `true` (default limit of 10 task rounds and 10 per stage reached), in which case Firstmate escalates to the captain while preserving the PR and evidence.
-When a `pass` verdict arrives, run `bin/fm-prove-it-works.sh check-ready <task-id> --worktree <worktree>` to run native `bitbucket-axi pr watch` for supported selectors (rechecking the returned head and selector against the frozen candidate), re-read the live PR, resolve superseding pipeline attempts, and inspect all bot comment pages and replies.
+When a `pass` verdict arrives, run `bin/fm-prove-it-works.sh check-ready <task-id> --worktree <worktree>` to run native `bitbucket-axi pr watch` for supported selectors (rechecking the returned head and selector against the frozen candidate), resolve the current AI review signal and all bot threads, and recheck that the candidate still matches.
 Only when `check-ready` returns `ready: true` may Firstmate arm `bin/fm-pr-check.sh <task-id> <pr-url>`, park or retain the reviewer through landing, and report the PR ready to the captain for manual Bitbucket landing.
 Any source push, destination advance, description edit, evidence change, or superseding required build invalidates readiness and requires a fresh check.
 

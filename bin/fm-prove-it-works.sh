@@ -9,10 +9,19 @@
 #   fm-prove-it-works.sh assign-reviewer <task-id> --reviewer-id <reviewer-id>
 #   fm-prove-it-works.sh deliver <task-id> --direction <to-reviewer|to-implementer> --generation <N> [--message <text> | --message-file <path>]
 #   fm-prove-it-works.sh reconcile <task-id>
-#   fm-prove-it-works.sh verdict <task-id> --generation <N> --reviewer-id <reviewer-id> --outcome <pass|fail|blocked|inconclusive> [--failed-stages <s1,s2,...>] [--verification-file <path>]
+#   fm-prove-it-works.sh verdict <task-id> --generation <N> --reviewer-id <reviewer-id> --outcome <pass|fail|blocked|inconclusive> [--failed-stages <s1,s2,...>]
 #   fm-prove-it-works.sh watch-pipelines <task-id> [--generation <N>] [--worktree <dir>]
 #   fm-prove-it-works.sh check-ready <task-id> [--worktree <dir>]
 #   fm-prove-it-works.sh status <task-id>
+#
+# Start both roles with /go-pikachu "<absolute result_file>". The request returns
+# the shared path, generation, fingerprint and read-only evidence_snapshot.
+# The implementer owns Why, How and Evidences; the reviewer appends one entry under
+# Reviewer verdict before calling verdict. Start the entry with these two lines:
+#   ### Round <N>
+#   Firstmate verdict: <fingerprint> | <reviewer-id> | <outcome> | <sorted failed stages or ->
+# Add findings citing the snapshot and reviewed revisions. Use commas without
+# spaces between failed stages. Preserve the existing reviewer section unchanged.
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,17 +33,21 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 
 # shellcheck source=bin/fm-prove-it-works-lib.sh
 . "$SCRIPT_DIR/fm-prove-it-works-lib.sh"
+# shellcheck source=bin/fm-dod-lib.sh
+. "$SCRIPT_DIR/fm-dod-lib.sh"
 
 usage() {
-  sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,/^set -eu$/{ /^set -eu$/d; p; }' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
 }
 
 PIW_LOCK=
 PIW_LOCK_HELD=0
 PIW_TMP=
+PIW_RESULT_DIR=
 piw_cleanup() {
   local rc=$?
   [ -z "$PIW_TMP" ] || rm -f -- "$PIW_TMP" 2>/dev/null || true
+  [ -z "$PIW_RESULT_DIR" ] || rm -rf -- "$PIW_RESULT_DIR"
   if [ "$PIW_LOCK_HELD" = 1 ]; then
     PIW_LOCK_HELD=0
     fm_lock_release "$PIW_LOCK" || true
@@ -58,54 +71,130 @@ piw_write_state() {  # <state-file> <json>
   PIW_TMP=
 }
 
-piw_resolve_commit_in_wt() {  # <wt> <hash>
-  local wt=$1 h=$2
-  [ -n "$h" ] || return 1
-  if [ -n "$wt" ] && [ -d "$wt" ]; then
-    git -C "$wt" rev-parse --verify --quiet "${h}^{commit}" 2>/dev/null && return 0
+piw_resolve_pr_commit() {  # <PR JSON> <source|destination> [local checkout]
+  local pr=$1 side=$2 wt=${3:-} h repo commit resolved
+  h=$(jq -er --arg side "$side" '.[$side].commit.hash | strings' <<< "$pr") || return 1
+  if fm_pr_head_valid "$h"; then
+    printf '%s\n' "$h"
+    return 0
   fi
-  fm_pr_head_valid "$h" && { printf '%s\n' "$h"; return 0; }
-  return 1
+  [[ "$h" =~ ^[0-9a-f]{7,39}$ ]] || return 1
+  repo=$(jq -er --arg side "$side" --arg fallback "$FM_PR_PATH" '.[$side].repository.full_name // $fallback | strings' <<< "$pr") || return 1
+  [[ "$repo" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || return 1
+  if [ -z "$wt" ] || ! resolved=$(git -C "$wt" rev-parse --verify --quiet "${h}^{commit}" 2>/dev/null); then
+    commit=$(bitbucket-axi api "/repositories/$repo/commit/$h" --json) || return 1
+    resolved=$(jq -er '.hash | strings' <<< "$commit") || return 1
+  fi
+  fm_pr_head_valid "$resolved" && [[ "$resolved" == "$h"* ]] || return 1
+  printf '%s\n' "$resolved"
 }
 
-# Watch one native PR pipeline selector via `bitbucket-axi pr watch`, then
-# recheck the returned selector and full commit hash against the frozen candidate.
-piw_watch_and_verify_selector() {  # <pr-num> <repo> <selector> <frozen-src> <timeout-secs> [<wt>]
-  local pr_num=$1 repo=$2 sel=$3 frozen_src=$4 timeout_secs=$5 wt=${6:-}
-  local watch_json ret_sel ret_sha ret_full ret_state ret_result
-  if ! watch_json=$(fm_run_timed "$timeout_secs" bitbucket-axi pr watch "$pr_num" --selector "$sel" -R "$repo" --json 2>/dev/null) || [ -z "$watch_json" ]; then
-    printf 'pr watch failed or timed out for selector %s\n' "$sel"
+# The native watch confirms the latest attempt on this PR and follows moved heads.
+# Require its successful TOON result to name the exact frozen head and selector.
+piw_watch_and_verify_selector() {  # <pr-num> <repo> <selector> <frozen-src> <timeout-secs>
+  local pr_num=$1 repo=$2 sel=$3 frozen_src=$4 timeout_secs=$5 watch_out quoted ret_sha
+  local native_sel=$sel
+  case "$sel" in
+    default|branch:*|custom:*|pull-requests:*) ;;
+    *)
+      if ! native_sel=$(fm_piw_resolve_pipeline_selector "$repo" "$pr_num" "$frozen_src" "$sel"); then
+        printf 'cannot uniquely resolve native PR pipeline selector %s on %s\n' "$sel" "$frozen_src"
+        return 1
+      fi ;;
+  esac
+  if ! watch_out=$(fm_run_timed "$((timeout_secs + 5))" bitbucket-axi pr watch "$pr_num" \
+      --selector "$native_sel" -R "$repo" --timeout "$timeout_secs" 2>/dev/null); then
+    printf 'native PR pipeline %s did not pass on %s\n' "$native_sel" "$frozen_src"
     return 1
   fi
-  ret_sel=$(printf '%s' "$watch_json" | jq -r '.selector.pattern // .selector.name // .target.selector.pattern // .target.selector.name // ""' 2>/dev/null || true)
-  ret_sha=$(printf '%s' "$watch_json" | jq -r '.commit.hash // .target.commit.hash // .head // ""' 2>/dev/null || true)
-  ret_state=$(printf '%s' "$watch_json" | jq -r '.state.name // .state // ""' 2>/dev/null || true)
-  ret_result=$(printf '%s' "$watch_json" | jq -r '.state.result.name // .result // ""' 2>/dev/null || true)
-  if [ "$ret_sel" != "$sel" ]; then
-    printf 'pr watch returned selector %s, expected %s\n' "${ret_sel:-none}" "$sel"
+  ret_sha=$(awk '/^source:$/ { source = 1; next }
+    /^[^[:blank:]]/ { source = 0 }
+    source && $1 == "commit:" { print $2 }' <<< "$watch_out")
+  if [ "$ret_sha" != "$frozen_src" ]; then
+    printf 'pr watch returned head %s, expected %s for selector %s\n' "${ret_sha:-none}" "$frozen_src" "$native_sel"
     return 1
   fi
-  ret_full=$(piw_resolve_commit_in_wt "$wt" "$ret_sha" 2>/dev/null || printf '%s' "$ret_sha")
-  if [ -z "$ret_full" ] || { [ "$ret_full" != "$frozen_src" ] && [[ "$frozen_src" != "$ret_full"* || "${#ret_full}" -lt 12 ]]; }; then
-    printf 'pr watch followed moved head %s != frozen %s for selector %s\n' "${ret_full:-none}" "$frozen_src" "$sel"
+  quoted=$(jq -cn --arg sel "$native_sel" '$sel')
+  if ! awk -v plain="$native_sel" -v quoted="$quoted" '
+    /^result: pass$/ { pass++ }
+    /^pipelines\[1\]\{selector,build,uuid,state,result\}:$/ {
+      if (getline != 1) exit 1
+      sub(/^[[:blank:]]+/, "")
+      if ((index($0, plain ",") == 1 || index($0, quoted ",") == 1) && /,completed,successful$/) row++
+    }
+    END { if (pass != 1 || row != 1) exit 1 }
+  ' <<< "$watch_out"; then
+    printf 'pr watch did not confirm successful selector %s on %s\n' "$native_sel" "$frozen_src"
     return 1
   fi
-  if [ "$ret_state" != COMPLETED ] || [ "$ret_result" != SUCCESSFUL ]; then
-    printf 'pr watch selector %s on %s is %s/%s\n' "$sel" "$frozen_src" "${ret_state:-UNKNOWN}" "${ret_result:-UNKNOWN}"
-    return 1
-  fi
-  return 0
+}
+
+piw_watch_pipelines() {  # <policy-json> <frozen-src> (PR URL already parsed)
+  local selectors sel timeout result=0
+  selectors=$(jq -r '[.required_selectors[], (.ai_review.completion_signal | select(.type == "pipeline_selector").selector)] | unique[]' <<< "$1") || return 1
+  timeout=$(jq -r '.timeouts.pipeline_register_seconds' <<< "$1") || return 1
+  while IFS= read -r sel; do
+    [ -n "$sel" ] || continue
+    piw_watch_and_verify_selector "$FM_PR_NUMBER" "$FM_PR_PATH" "$sel" "$2" "$timeout" || result=1
+  done <<< "$selectors"
+  return "$result"
+}
+
+# Split one read of the shared result into byte-exact implementation and history files.
+piw_capture_result() {  # <result.md>
+  local file=$1 proof_bytes
+  [ -n "$PIW_RESULT_DIR" ] || PIW_RESULT_DIR=$(mktemp -d "$STATE/.piw-result.XXXXXX") || return 1
+  cp -- "$file" "$PIW_RESULT_DIR/result" || return 1
+  proof_bytes=$(LC_ALL=C awk '
+    /^## Why$/ { if (section != 0 || verdicts) exit 1; section = 1 }
+    /^## How$/ { if (section != 1 || verdicts) exit 1; section = 2 }
+    /^## Evidences$/ { if (section != 2 || verdicts) exit 1; section = 3 }
+    /^## Reviewer verdict$/ {
+      if (section != 3 || verdicts++) exit 1
+      print bytes + 0
+    }
+    !verdicts { bytes += length($0) + 1 }
+    END { if (verdicts != 1) exit 1 }
+  ' "$PIW_RESULT_DIR/result") || return 1
+  head -c "$proof_bytes" "$PIW_RESULT_DIR/result" > "$PIW_RESULT_DIR/proof" &&
+    tail -c "+$((proof_bytes + 1))" "$PIW_RESULT_DIR/result" > "$PIW_RESULT_DIR/history"
+}
+
+piw_recorded_history_intact() {  # <state-json>
+  local state=$1 bytes sha live_sha
+  bytes=$(jq -r '.verdict_history[-1].history_bytes // 0' <<< "$state") || return 1
+  [ "$bytes" -gt 0 ] || return 0
+  sha=$(jq -r '.verdict_history[-1].history_sha256' <<< "$state") || return 1
+  head -c "$bytes" "$PIW_RESULT_DIR/history" > "$PIW_RESULT_DIR/recorded" || return 1
+  live_sha=$(fm_piw_sha256_file "$PIW_RESULT_DIR/recorded") || return 1
+  [ "$live_sha" = "$sha" ]
+}
+
+piw_pr_body() {  # <raw-pr-json>
+  jq -ce '{description, rendered: (.rendered.description.html // null)} | select(.description | type == "string")' <<< "$1"
+}
+
+piw_request_receipt() {  # <state-json> <generation> <result.md> <reused>
+  jq -c --arg gen "$2" --arg result "$3" --argjson reused "$4" '
+    .reviewer_task_id as $reviewer
+    | .generations[$gen]
+    | {generation, fingerprint, pr_url, source_commit, destination_commit,
+       result_file: $result, evidence_snapshot,
+       pr_description_snapshot: (.snapshot_dir + "/pr-body.md"),
+       reviewer_invocation: ("/go-pikachu " + ($result | @json)),
+       reviewer_task_id: $reviewer, needs_reviewer_assign: ($reviewer == ""), reused: $reused}
+  ' <<< "$1"
 }
 
 piw_send_saved_delivery() {  # <target-id> <message>
   local target_id=$1 msg=$2
   [ "${FM_PIW_DELIVER_DRY_FAIL:-0}" != 1 ] || return 1
-  FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" FM_CONFIG_OVERRIDE="$CONFIG" \
+  FM_SEND_IDEMPOTENT=1 FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" FM_CONFIG_OVERRIDE="$CONFIG" \
     "$SCRIPT_DIR/fm-send.sh" "fm-$target_id" "$msg" >/dev/null
 }
 
 cmd=${1:-}
-[ -n "$cmd" ] || { usage; exit 1; }
+case "$cmd" in '' ) usage; exit 1 ;; -h|--help|help) usage; exit 0 ;; esac
 shift
 
 case "$cmd" in
@@ -152,6 +241,13 @@ case "$cmd" in
     policy_json=$(fm_piw_policy_read_normalized "$policy_file" "$project_dir" "$checklist") || exit 1
     piw_acquire_lock "$id"
     state_file=$(fm_piw_state_path "$STATE" "$id")
+    if [ -f "$state_file" ]; then
+      jq -ce --arg project "$project" --argjson policy "$policy_json" 'select(.project == $project and .policy == $policy)' "$state_file" || {
+        echo "error: '$id' already has a review record with a different project or policy" >&2
+        exit 1
+      }
+      exit 0
+    fi
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     init_json=$(jq -cn \
       --arg id "$id" \
@@ -182,6 +278,7 @@ case "$cmd" in
           pr_body: 0
         },
         generations: {},
+        verdict_history: [],
         historical_verdicts: [],
         updated_at: $now
       }')
@@ -237,63 +334,66 @@ case "$cmd" in
       exit 1
     }
     pr_src_branch=$(printf '%s' "$pr_raw" | jq -r '.source.branch.name // ""')
-    pr_src_raw=$(printf '%s' "$pr_raw" | jq -r '.source.commit.hash // ""')
     pr_dest_branch=$(printf '%s' "$pr_raw" | jq -r '.destination.branch.name // ""')
-    pr_dest_raw=$(printf '%s' "$pr_raw" | jq -r '.destination.commit.hash // ""')
     [ "$pr_dest_branch" = "$policy_dest" ] || {
       echo "error: PR destination '$pr_dest_branch' does not match policy destination '$policy_dest'" >&2
       exit 1
     }
-    pr_src_full=$(piw_resolve_commit_in_wt "$wt" "$pr_src_raw") || {
-      echo "error: cannot resolve remote PR source commit '$pr_src_raw' in $wt" >&2
+    pr_src_full=$(piw_resolve_pr_commit "$pr_raw" source "$wt") || {
+      echo "error: cannot resolve remote PR source commit on $pr_url" >&2
       exit 1
     }
     [ "$local_head" = "$pr_src_full" ] || {
       echo "error: clean local HEAD ($local_head) does not match remote PR source ($pr_src_full); push before requesting review" >&2
       exit 1
     }
-    pr_dest_full=$(piw_resolve_commit_in_wt "$wt" "$pr_dest_raw") || pr_dest_full=$pr_dest_raw
-    [ -n "$pr_dest_full" ] || {
-      echo "error: PR destination commit missing from remote payload" >&2
+    pr_dest_full=$(piw_resolve_pr_commit "$pr_raw" destination "$wt") || {
+      echo "error: cannot resolve remote PR destination commit on $pr_url" >&2
       exit 1
     }
-    pr_body=$(bitbucket-axi pr view "$FM_PR_NUMBER" --full -R "$FM_PR_PATH" 2>/dev/null) || {
-      echo "error: failed to read full PR description via bitbucket-axi pr view --full" >&2
+    pr_body=$(piw_pr_body "$pr_raw") || {
+      echo "error: missing PR description in Bitbucket response" >&2
       exit 1
     }
     result_file="$DATA/$id/result.md"
-    [ -s "$result_file" ] || {
-      echo "error: $result_file is missing or empty; worker must submit initial evidence before requesting review" >&2
+    if ! piw_capture_result "$result_file" || ! piw_recorded_history_intact "$state_json"; then
+      echo "error: $result_file must contain the shared Pikachu sections and preserve recorded reviewer history" >&2
       exit 1
-    }
-    result_sha=$(fm_piw_sha256_file "$result_file")
+    fi
+    result_sha=$(fm_piw_sha256_file "$PIW_RESULT_DIR/proof")
     pr_body_sha=$(fm_piw_sha256_text "$pr_body")
-    policy_sha=$(printf '%s' "$state_json" | jq -c '.policy' | { if command -v shasum >/dev/null 2>&1; then shasum -a 256 | awk '{print $1}'; else sha256sum | awk '{print $1}'; fi; })
+    policy_sha=$(fm_piw_sha256_text "$(jq -c '.policy' <<< "$state_json")")
     brief_file="$DATA/$id/brief.md"
     intent_sha=
     [ ! -f "$brief_file" ] || intent_sha=$(fm_piw_sha256_file "$brief_file")
-    fingerprint=$(fm_piw_sha256_text "$pr_src_full:$pr_dest_full:$pr_body_sha:$result_sha:$intent_sha:$policy_sha")
+    fingerprint=$(fm_piw_sha256_text "$FM_PR_URL:$pr_src_branch:$pr_src_full:$pr_dest_branch:$pr_dest_full:$pr_body_sha:$result_sha:$intent_sha:$policy_sha")
 
-    cur_gen=$(printf '%s' "$state_json" | jq -r '.current_generation')
-    cur_fp=
-    cur_sub=
-    if [ "$cur_gen" -gt 0 ]; then
-      cur_fp=$(printf '%s' "$state_json" | jq -r --arg g "$cur_gen" '.generations[$g].fingerprint // ""')
-      cur_sub=$(printf '%s' "$state_json" | jq -r --arg g "$cur_gen" '.generations[$g].submission_id // ""')
+    cur_gen=$(jq -r '.current_generation' <<< "$state_json")
+    cur_fp=$(jq -r --arg g "$cur_gen" '.generations[$g].fingerprint // ""' <<< "$state_json")
+    if [ "$cur_gen" -gt 0 ] && [ "$(jq -r --arg g "$cur_gen" '.generations[$g].pr_url' <<< "$state_json")" != "$FM_PR_URL" ]; then
+      echo "error: resubmission must use the original pull request" >&2
+      exit 1
     fi
-    if [ "$cur_gen" -gt 0 ] && { [ "$fingerprint" = "$cur_fp" ] || { [ -n "$submission_id" ] && [ "$submission_id" = "$cur_sub" ]; }; }; then
-      reviewer_id=$(printf '%s' "$state_json" | jq -r '.reviewer_task_id')
-      jq -cn --argjson gen "$cur_gen" --arg reviewer "$reviewer_id" --arg fp "$fingerprint" '
-        {generation: $gen, reused: true, reviewer_task_id: $reviewer, needs_reviewer_assign: ($reviewer == ""), fingerprint: $fp}'
+    if [ -n "$submission_id" ] && jq -e --arg sub "$submission_id" --arg g "$cur_gen" --arg fp "$fingerprint" '
+        any(.generations | to_entries[]; .value.submission_id == $sub and (.key != $g or .value.fingerprint != $fp))
+      ' <<< "$state_json" >/dev/null; then
+      echo "error: submission id '$submission_id' already belongs to another candidate or round" >&2
+      exit 1
+    fi
+    if [ "$fingerprint" = "$cur_fp" ]; then
+      piw_request_receipt "$state_json" "$cur_gen" "$result_file" true
       exit 0
     fi
 
     new_gen=$((cur_gen + 1))
-    snap_dir="$DATA/$id/snapshots/gen-$new_gen"
-    mkdir -p "$snap_dir"
-    cp -- "$result_file" "$snap_dir/result.md"
-    printf '%s' "$pr_body" > "$snap_dir/pr-body.md"
+    mkdir -p "$DATA/$id/snapshots"
+    snap_dir=$(mktemp -d "$DATA/$id/snapshots/gen-$new_gen.XXXXXX")
+    # Keep proof beside the working result so its relative artifact links still resolve.
+    snapshot_file="$DATA/$id/result.${snap_dir##*/}.md"
+    (set -C; cat "$PIW_RESULT_DIR/proof" > "$snapshot_file")
+    jq -j '.description' <<< "$pr_body" > "$snap_dir/pr-body.md"
     printf '%s\n' "$pr_raw" > "$snap_dir/pr.json"
+    chmod a-w "$snapshot_file" "$snap_dir/pr-body.md" "$snap_dir/pr.json"
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     updated=$(printf '%s' "$state_json" | jq -c \
       --arg g "$new_gen" \
@@ -311,8 +411,10 @@ case "$cmd" in
       --arg policy_sha "$policy_sha" \
       --arg fp "$fingerprint" \
       --arg sub "$submission_id" \
-      --arg snap "$snap_dir" '
+      --arg snap "$snap_dir" \
+      --arg proof "$snapshot_file" '
       .current_generation = $gn
+      | .approved_generation = null
       | .ready = false
       | .updated_at = $now
       | .generations[$g] = {
@@ -328,16 +430,16 @@ case "$cmd" in
           destination_commit: $dest_commit,
           pr_body_sha256: $pr_body_sha,
           result_sha256: $result_sha,
+          result_format: "shared-pikachu",
           intent_sha256: $intent_sha,
           policy_sha256: $policy_sha,
           snapshot_dir: $snap,
+          evidence_snapshot: $proof,
           status: "pending_review",
           verdict: null
         }')
     piw_write_state "$state_file" "$updated"
-    reviewer_id=$(printf '%s' "$updated" | jq -r '.reviewer_task_id')
-    jq -cn --argjson gen "$new_gen" --arg reviewer "$reviewer_id" --arg fp "$fingerprint" '
-      {generation: $gen, reused: false, reviewer_task_id: $reviewer, needs_reviewer_assign: ($reviewer == ""), fingerprint: $fp}'
+    piw_request_receipt "$updated" "$new_gen" "$result_file" false
     ;;
   assign-reviewer)
     id=${1:-}
@@ -399,7 +501,7 @@ case "$cmd" in
       to-reviewer|to-implementer) ;;
       *) echo "error: --direction must be to-reviewer or to-implementer" >&2; exit 1 ;;
     esac
-    case "$gen" in ''|*[!0-9]*) echo "error: --generation must be a positive integer" >&2; exit 1 ;; esac
+    case "$gen" in ''|0*|*[!0-9]*) echo "error: --generation must be a positive integer without leading zeroes" >&2; exit 1 ;; esac
     if [ -n "$message_file" ]; then
       [ -r "$message_file" ] || { echo "error: unreadable --message-file '$message_file'" >&2; exit 1; }
       message=$(cat "$message_file")
@@ -431,8 +533,19 @@ case "$cmd" in
         target_id=$(printf '%s' "$state_json" | jq -r '.author_task_id')
       fi
       [ -n "$target_id" ] || { echo "error: no target worker assigned for direction $direction" >&2; exit 1; }
+      if ! jq -e --arg gen "$gen" '.generations[$gen] != null' <<< "$state_json" >/dev/null; then
+        echo "error: generation $gen has not been submitted" >&2
+        exit 1
+      fi
       delivery_id="$id:$direction:gen-$gen:$(fm_piw_sha256_text "$message")"
-      saved_msg=$message
+      if jq -e --arg did "$delivery_id" --arg target "$target_id" '
+          any(.delivery_history[]; .delivery_id == $did and .target_id == $target)
+        ' <<< "$state_json" >/dev/null; then
+        jq -cn --arg did "$delivery_id" --arg tid "$target_id" '
+          {delivery_id: $did, target_id: $tid, delivered: true, replayed: true}'
+        exit 0
+      fi
+      saved_msg="Prove-it-works generation $gen"$'\n\n'"$message"
       replayed=false
       now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
       state_json=$(printf '%s' "$state_json" | jq -c \
@@ -505,11 +618,10 @@ case "$cmd" in
     fm_pr_task_id_valid "$id" || { echo "error: invalid task id '$id'" >&2; exit 1; }
     shift
     gen=
-    wt=
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --generation) gen=${2:-}; shift 2 ;;
-        --worktree) wt=${2:-}; shift 2 ;;
+        --worktree) shift 2 ;;
         *) echo "error: unknown flag '$1'" >&2; exit 1 ;;
       esac
     done
@@ -521,26 +633,10 @@ case "$cmd" in
     gen_json=$(printf '%s' "$state_json" | jq -c --arg g "$gen" '.generations[$g]')
     pr_url=$(printf '%s' "$gen_json" | jq -r '.pr_url')
     fm_pr_url_parse "$pr_url" || { echo "error: invalid PR URL '$pr_url'" >&2; exit 1; }
-    frozen_src=$(printf '%s' "$gen_json" | jq -r '.source_commit')
-    watch_timeout=$(printf '%s' "$state_json" | jq -r '.policy.timeouts.pipeline_register_seconds // 60')
-    req_selectors=$(printf '%s' "$state_json" | jq -r '.policy.required_selectors[]')
-    ai_mode=$(printf '%s' "$state_json" | jq -r '.policy.ai_review.mode')
-    sig_type=$(printf '%s' "$state_json" | jq -r '.policy.ai_review.completion_signal.type // ""')
-    sig_selector=$(printf '%s' "$state_json" | jq -r '.policy.ai_review.completion_signal.selector // ""')
-    while IFS= read -r sel; do
-      [ -n "$sel" ] || continue
-      if ! err=$(piw_watch_and_verify_selector "$FM_PR_NUMBER" "$FM_PR_PATH" "$sel" "$frozen_src" "$watch_timeout" "$wt"); then
-        echo "error: $err" >&2
-        exit 1
-      fi
-    done <<EOF
-$req_selectors
-EOF
-    if [ "$ai_mode" = bot ] && [ "$sig_type" = pipeline_selector ] && [ -n "$sig_selector" ]; then
-      if ! err=$(piw_watch_and_verify_selector "$FM_PR_NUMBER" "$FM_PR_PATH" "$sig_selector" "$frozen_src" "$watch_timeout" "$wt"); then
-        echo "error: $err" >&2
-        exit 1
-      fi
+    frozen_src=$(jq -r '.source_commit' <<< "$gen_json")
+    if ! watch_err=$(piw_watch_pipelines "$(jq -c '.policy' <<< "$state_json")" "$frozen_src"); then
+      echo "error: $watch_err" >&2
+      exit 1
     fi
     jq -cn --argjson gn "$gen" --arg sha "$frozen_src" '{watched: true, generation: $gn, source_commit: $sha}'
     ;;
@@ -553,19 +649,16 @@ EOF
     reviewer_id=
     outcome=
     failed_stages=
-    verification_file="$DATA/$id/verification.md"
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --generation) gen=${2:-}; shift 2 ;;
         --reviewer-id) reviewer_id=${2:-}; shift 2 ;;
         --outcome) outcome=${2:-}; shift 2 ;;
         --failed-stages) failed_stages=${2:-}; shift 2 ;;
-        --verification-file) verification_file=${2:-}; shift 2 ;;
         *) echo "error: unknown flag '$1'" >&2; exit 1 ;;
       esac
     done
-    case "$gen" in ''|*[!0-9]*) echo "error: --generation must be a positive integer" >&2; exit 1 ;; esac
-    [ "$gen" -ge 1 ] || { echo "error: --generation must be >= 1" >&2; exit 1; }
+    case "$gen" in ''|0*|*[!0-9]*) echo "error: --generation must be a positive integer without leading zeroes" >&2; exit 1 ;; esac
     [ -n "$reviewer_id" ] || { echo "error: --reviewer-id is required" >&2; exit 1; }
     case "$outcome" in
       pass|fail|blocked|inconclusive) ;;
@@ -591,38 +684,10 @@ EOF
       echo "error: verdict generation $gen exceeds current generation $cur_gen" >&2
       exit 1
     }
-    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    if [ "$gen" -lt "$cur_gen" ]; then
-      updated=$(printf '%s' "$state_json" | jq -c \
-        --argjson gn "$gen" \
-        --arg rev "$reviewer_id" \
-        --arg out "$outcome" \
-        --arg now "$now" '
-        .historical_verdicts += [{generation: $gn, reviewer_id: $rev, outcome: $out, recorded_at: $now, ignored_as_stale: true}]
-        | .updated_at = $now')
-      piw_write_state "$state_file" "$updated"
-      jq -cn --argjson gn "$gen" --argjson cur "$cur_gen" '{generation: $gn, current_generation: $cur, stale_generation: true, ready: false}'
-      exit 0
-    fi
-
-    existing_outcome=$(printf '%s' "$state_json" | jq -r --arg g "$gen" '.generations[$g].verdict.outcome // ""')
-    if [ "$existing_outcome" = "$outcome" ]; then
-      ready_now=$(printf '%s' "$state_json" | jq -r '.ready')
-      escalated_now=$(printf '%s' "$state_json" | jq -r '.escalated')
-      jq -cn --argjson gn "$gen" --arg out "$outcome" --argjson ready "$ready_now" --argjson esc "$escalated_now" '
-        {generation: $gn, outcome: $out, duplicate: true, ready: $ready, escalated: $esc}'
-      exit 0
-    fi
-
-    verif_sha=
-    if [ "$outcome" = pass ]; then
-      [ -s "$verification_file" ] || {
-        echo "error: pass verdict requires non-empty verification report at $verification_file" >&2
-        exit 1
-      }
-      verif_sha=$(fm_piw_sha256_file "$verification_file")
-    fi
-
+    gen_json=$(jq -ce --arg g "$gen" '.generations[$g] | select(.result_format == "shared-pikachu")' <<< "$state_json") || {
+      echo "error: generation $gen has no shared Pikachu submission" >&2
+      exit 1
+    }
     stages_json='[]'
     if [ "$outcome" = fail ] && [ -n "$failed_stages" ]; then
       IFS=, read -r -a stage_arr <<< "$failed_stages"
@@ -632,56 +697,115 @@ EOF
           *) echo "error: invalid failed stage '$st'" >&2; exit 1 ;;
         esac
       done
-      stages_json=$(printf '%s\n' "${stage_arr[@]}" | jq -R . | jq -s .)
+      stages_json=$(printf '%s\n' "${stage_arr[@]}" | jq -R . | jq -cs unique)
+    elif [ -n "$failed_stages" ]; then
+      echo "error: --failed-stages requires a fail verdict" >&2
+      exit 1
     fi
 
-    updated=$(printf '%s' "$state_json" | jq -c \
+    result_file="$DATA/$id/result.md"
+    frozen_proof=$(jq -r '.result_sha256' <<< "$gen_json")
+    snapshot_file=$(jq -r '.evidence_snapshot' <<< "$gen_json")
+    if ! piw_capture_result "$result_file" || ! piw_recorded_history_intact "$state_json" ||
+       [ "$(fm_piw_sha256_file "$snapshot_file")" != "$frozen_proof" ]; then
+      echo "error: shared result, recorded reviewer history, or frozen evidence is missing or changed" >&2
+      exit 1
+    fi
+    if [ "$gen" = "$cur_gen" ] && [ "$outcome" = pass ] &&
+       [ "$(fm_piw_sha256_file "$PIW_RESULT_DIR/proof")" != "$frozen_proof" ]; then
+      echo "error: implementation evidence changed after submission; request a new generation before passing it" >&2
+      exit 1
+    fi
+    history="$PIW_RESULT_DIR/history"
+    previous_bytes=$(jq -r '.verdict_history[-1].history_bytes // 0' <<< "$state_json")
+    history_bytes=$(wc -c < "$history" | tr -d '[:space:]')
+    fingerprint=$(jq -r '.fingerprint' <<< "$gen_json")
+    if [ "$history_bytes" = "$previous_bytes" ] && jq -e \
+      --argjson gen "$gen" --arg reviewer "$reviewer_id" --arg out "$outcome" --argjson stages "$stages_json" '
+      .verdict_history[-1] | .generation == $gen and .reviewer_id == $reviewer and .outcome == $out and .failed_stages == $stages
+    ' <<< "$state_json" >/dev/null; then
+      jq -c --argjson gen "$gen" --arg out "$outcome" '
+        {generation: $gen, outcome: $out, duplicate: true, ready: (.ready and $gen == .current_generation),
+         stale_generation: ($gen != .current_generation), escalated}' <<< "$state_json"
+      exit 0
+    fi
+    stages_label=$(jq -r 'join(",") | if length > 0 then . else "-" end' <<< "$stages_json")
+    verdict_header="### Round $gen"
+    verdict_binding="Firstmate verdict: $fingerprint | $reviewer_id | $outcome | $stages_label"
+    if [ "$previous_bytes" = 0 ]; then
+      awk 'NR > 1' "$history" > "$PIW_RESULT_DIR/entry"
+    else
+      tail -c "+$((previous_bytes + 1))" "$history" > "$PIW_RESULT_DIR/entry"
+    fi
+    if ! awk -v header="$verdict_header" -v binding="$verdict_binding" -v initial="$previous_bytes" '
+      !started && /^[[:space:]]*$/ { next }
+      !started && initial == 0 && /^<!--[[:space:]]+Reviewer appends .*-->[[:space:]]*$/ { next }
+      !started { if ($0 != header) exit 1; started = 1; next }
+      !bound && /^[[:space:]]*$/ { next }
+      !bound { if ($0 != binding) exit 1; bound = 1; next }
+      /^### Round / { exit 1 }
+      /[^[:space:]]/ { nonempty = 1 }
+      END { if (!bound || !nonempty) exit 1 }
+    ' "$PIW_RESULT_DIR/entry"; then
+      echo "error: append one matching verdict with findings to ## Reviewer verdict in $result_file" >&2
+      printf 'expected verdict lines:\n%s\n%s\n' "$verdict_header" "$verdict_binding" >&2
+      exit 1
+    fi
+    history_sha=$(fm_piw_sha256_file "$history")
+    existing_outcome=$(jq -r '.verdict.outcome // ""' <<< "$gen_json")
+    if [ "$gen" = "$cur_gen" ] && { [ "$existing_outcome" = fail ] || [ "$existing_outcome" = pass ]; }; then
+      echo "error: generation $gen already has a $existing_outcome verdict; submit changed evidence or candidate for another round" >&2
+      exit 1
+    fi
+    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    updated=$(jq -c \
       --arg g "$gen" \
       --argjson gn "$gen" \
       --arg rev "$reviewer_id" \
       --arg out "$outcome" \
-      --arg verif_sha "$verif_sha" \
-      --arg verif_file "$verification_file" \
+      --arg fp "$fingerprint" \
+      --arg history_sha "$history_sha" \
+      --argjson history_bytes "$history_bytes" \
       --arg now "$now" \
       --argjson stages "$stages_json" '
-      .generations[$g].status = $out
-      | .generations[$g].verdict = {
+      ($gn != .current_generation) as $stale
+      | {
+          generation: $gn,
+          fingerprint: $fp,
           outcome: $out,
           reviewer_id: $rev,
           failed_stages: $stages,
-          verification_file: $verif_file,
-          verification_sha256: $verif_sha,
+          history_bytes: $history_bytes,
+          history_sha256: $history_sha,
           recorded_at: $now
-        }
+        } as $verdict
+      | .verdict_history += [$verdict]
       | .updated_at = $now
-      | if $out == "pass" then
-          .approved_generation = $gn
-        elif $out == "fail" then
-          .ready = false
-          | .approved_generation = null
-          | .task_rounds_used += 1
-          | reduce $stages[] as $s (.; .stage_rounds_used[$s] = ((.stage_rounds_used[$s] // 0) + 1))
-          | .policy.limits.max_stage_rounds as $max_stage
-          | if (.task_rounds_used >= .policy.limits.max_task_rounds)
-               or any(.stage_rounds_used[]; . >= $max_stage) then
-              .escalated = true
-              | .escalation_reason = "round_limit_reached"
-            else . end
+      | if $stale then .historical_verdicts += [$verdict + {ignored_as_stale: true}]
         else
-          .ready = false
-          | .approved_generation = null
-        end')
+          .generations[$g].status = $out
+          | .generations[$g].verdict = $verdict
+          | .ready = false
+          | if $out == "pass" then .approved_generation = $gn
+            elif $out == "fail" then
+              .approved_generation = null
+              | .task_rounds_used += 1
+              | reduce $stages[] as $s (.; .stage_rounds_used[$s] = ((.stage_rounds_used[$s] // 0) + 1))
+              | .policy.limits.max_stage_rounds as $max_stage
+              | if (.task_rounds_used >= .policy.limits.max_task_rounds)
+                   or any(.stage_rounds_used[]; . >= $max_stage) then
+                  .escalated = true
+                  | .escalation_reason = "round_limit_reached"
+                else . end
+            else .approved_generation = null end
+        end' <<< "$state_json")
     piw_write_state "$state_file" "$updated"
-    printf '%s\n' "$updated" | jq -c '{
-      generation: .current_generation,
-      outcome: .generations[(.current_generation | tostring)].verdict.outcome,
-      task_rounds_used: .task_rounds_used,
-      stage_rounds_used: .stage_rounds_used,
-      escalated: .escalated,
-      escalation_reason: .escalation_reason,
-      approved_generation: .approved_generation,
-      ready: .ready
-    }'
+    jq -c --argjson gen "$gen" --arg out "$outcome" '{
+      generation: $gen, current_generation, outcome: $out,
+      stale_generation: ($gen != .current_generation),
+      task_rounds_used, stage_rounds_used, escalated, escalation_reason, approved_generation,
+      ready: (.ready and $gen == .current_generation)
+    }' <<< "$updated"
     ;;
   check-ready)
     id=${1:-}
@@ -705,116 +829,35 @@ EOF
     reasons=()
     if [ "$cur_gen" -lt 1 ] || [ "$app_gen" != "$cur_gen" ]; then
       reasons+=("current generation $cur_gen has no passing verdict")
-    fi
-
-    if [ "${#reasons[@]}" -eq 0 ]; then
-      gen_json=$(printf '%s' "$state_json" | jq -c --arg g "$cur_gen" '.generations[$g]')
-      pr_url=$(printf '%s' "$gen_json" | jq -r '.pr_url')
+    else
+      gen_json=$(jq -c --arg g "$cur_gen" '.generations[$g]' <<< "$state_json")
+      if ! jq -e '.result_format == "shared-pikachu" and .verdict.outcome == "pass" and .verdict.fingerprint == .fingerprint' <<< "$gen_json" >/dev/null; then
+        reasons+=("current generation needs a passing verdict on a shared Pikachu submission")
+      fi
+      pr_url=$(jq -r '.pr_url' <<< "$gen_json")
       fm_pr_url_parse "$pr_url" || reasons+=("invalid PR URL $pr_url")
     fi
 
     if [ "${#reasons[@]}" -eq 0 ]; then
-      frozen_src=$(printf '%s' "$gen_json" | jq -r '.source_commit')
-      frozen_dest_branch=$(printf '%s' "$gen_json" | jq -r '.destination_branch')
-      frozen_dest_commit=$(printf '%s' "$gen_json" | jq -r '.destination_commit')
-      frozen_body_sha=$(printf '%s' "$gen_json" | jq -r '.pr_body_sha256')
-      frozen_result_sha=$(printf '%s' "$gen_json" | jq -r '.result_sha256')
-      frozen_verif_file=$(printf '%s' "$gen_json" | jq -r '.verdict.verification_file')
-      frozen_verif_sha=$(printf '%s' "$gen_json" | jq -r '.verdict.verification_sha256')
-
-      live_result_sha=$(fm_piw_sha256_file "$DATA/$id/result.md" 2>/dev/null || true)
-      [ "$live_result_sha" = "$frozen_result_sha" ] || reasons+=("result.md changed after review")
-      live_verif_sha=$(fm_piw_sha256_file "$frozen_verif_file" 2>/dev/null || true)
-      [ "$live_verif_sha" = "$frozen_verif_sha" ] || reasons+=("verification.md changed after review")
-
-      if ! live_pr=$(bitbucket-axi api "/repositories/$FM_PR_PATH/pullrequests/$FM_PR_NUMBER" --json 2>/dev/null) || [ -z "$live_pr" ]; then
-        reasons+=("cannot read live PR $pr_url")
-      else
-        live_state=$(printf '%s' "$live_pr" | jq -r '.state // ""')
-        live_src_raw=$(printf '%s' "$live_pr" | jq -r '.source.commit.hash // ""')
-        live_dest_branch=$(printf '%s' "$live_pr" | jq -r '.destination.branch.name // ""')
-        live_dest_raw=$(printf '%s' "$live_pr" | jq -r '.destination.commit.hash // ""')
-        [ "$live_state" = OPEN ] || reasons+=("PR state is $live_state, expected OPEN")
-        live_src=$(piw_resolve_commit_in_wt "$wt" "$live_src_raw" 2>/dev/null || printf '%s' "$live_src_raw")
-        [ "$live_src" = "$frozen_src" ] || reasons+=("PR source commit changed ($live_src != $frozen_src)")
-        [ "$live_dest_branch" = "$frozen_dest_branch" ] || reasons+=("PR destination branch changed ($live_dest_branch != $frozen_dest_branch)")
-        live_dest=$(piw_resolve_commit_in_wt "$wt" "$live_dest_raw" 2>/dev/null || printf '%s' "$live_dest_raw")
-        [ "$live_dest" = "$frozen_dest_commit" ] || reasons+=("PR destination commit moved ($live_dest != $frozen_dest_commit)")
-      fi
-
-      if live_body=$(bitbucket-axi pr view "$FM_PR_NUMBER" --full -R "$FM_PR_PATH" 2>/dev/null); then
-        live_body_sha=$(fm_piw_sha256_text "$live_body")
-        [ "$live_body_sha" = "$frozen_body_sha" ] || reasons+=("PR description changed after review")
-      else
-        reasons+=("cannot read live PR description")
-      fi
-
-      # Required Bitbucket pipelines for exact PR and source commit.
-      req_selectors=$(printf '%s' "$state_json" | jq -r '.policy.required_selectors[]')
-      ai_mode=$(printf '%s' "$state_json" | jq -r '.policy.ai_review.mode')
-      sig_type=$(printf '%s' "$state_json" | jq -r '.policy.ai_review.completion_signal.type // ""')
-      sig_selector=$(printf '%s' "$state_json" | jq -r '.policy.ai_review.completion_signal.selector // ""')
-      watch_timeout=$(printf '%s' "$state_json" | jq -r '.policy.timeouts.pipeline_register_seconds // 60')
-      pr_help_watch=$(bitbucket-axi pr --help 2>&1 || true)
-
-      if [ -n "$req_selectors" ] || { [ "$ai_mode" = bot ] && [ "$sig_type" = pipeline_selector ]; }; then
-        if printf '%s' "$pr_help_watch" | grep -q 'watch'; then
-          while IFS= read -r sel; do
-            [ -n "$sel" ] || continue
-            if ! watch_err=$(piw_watch_and_verify_selector "$FM_PR_NUMBER" "$FM_PR_PATH" "$sel" "$frozen_src" "$watch_timeout" "$wt"); then
-              reasons+=("$watch_err")
-            fi
-          done <<EOF
-$req_selectors
-EOF
-          if [ "$ai_mode" = bot ] && [ "$sig_type" = pipeline_selector ] && [ -n "$sig_selector" ]; then
-            if ! watch_err=$(piw_watch_and_verify_selector "$FM_PR_NUMBER" "$FM_PR_PATH" "$sig_selector" "$frozen_src" "$watch_timeout" "$wt"); then
-              reasons+=("$watch_err")
-            fi
-          fi
-        fi
-        if ! pipes_json=$(bitbucket-axi api "/repositories/$FM_PR_PATH/pullrequests/$FM_PR_NUMBER/pipelines" --json 2>/dev/null) || [ -z "$pipes_json" ]; then
-          reasons+=("cannot read PR pipelines for $pr_url")
-        else
-          while IFS= read -r sel; do
-            [ -n "$sel" ] || continue
-            sel_status=$(printf '%s' "$pipes_json" | jq -r --arg sel "$sel" --arg sha "$frozen_src" '
-              (if type == "object" and (.values | type) == "array" then .values elif type == "array" then . else [] end)
-              | map(select(
-                  (.target.selector.pattern // .target.selector.name // "") == $sel
-                  and ((.target.commit.hash // "") == $sha or ($sha | startswith(.target.commit.hash // "__never__")))
-                ))
-              | sort_by(.build_number // 0, .created_on // "")
-              | last
-              | if . == null then "MISSING"
-                elif (.state.name // "") != "COMPLETED" then "PENDING:" + (.state.name // "UNKNOWN")
-                elif (.state.result.name // "") != "SUCCESSFUL" then "FAILED:" + (.state.result.name // "UNKNOWN")
-                else "SUCCESSFUL" end')
-            [ "$sel_status" = SUCCESSFUL ] || reasons+=("required pipeline '$sel' on $frozen_src is $sel_status")
-          done <<EOF
-$req_selectors
-EOF
-          if [ "$ai_mode" = bot ] && [ "$sig_type" = pipeline_selector ]; then
-            bot_pipe_status=$(printf '%s' "$pipes_json" | jq -r --arg sel "$sig_selector" --arg sha "$frozen_src" '
-              (if type == "object" and (.values | type) == "array" then .values elif type == "array" then . else [] end)
-              | map(select(
-                  (.target.selector.pattern // .target.selector.name // "") == $sel
-                  and ((.target.commit.hash // "") == $sha or ($sha | startswith(.target.commit.hash // "__never__")))
-                ))
-              | sort_by(.build_number // 0, .created_on // "")
-              | last
-              | if . == null then "MISSING"
-                elif (.state.name // "") != "COMPLETED" then "PENDING:" + (.state.name // "UNKNOWN")
-                elif (.state.result.name // "") != "SUCCESSFUL" then "FAILED:" + (.state.result.name // "UNKNOWN")
-                else "SUCCESSFUL" end')
-            [ "$bot_pipe_status" = SUCCESSFUL ] || reasons+=("AI review pipeline '$sig_selector' on $frozen_src is $bot_pipe_status")
-          fi
-        fi
+      frozen_src=$(jq -r '.source_commit' <<< "$gen_json")
+      policy=$(jq -c '.policy' <<< "$state_json")
+      ai_mode=$(jq -r '.ai_review.mode' <<< "$policy")
+      sig_type=$(jq -r '.ai_review.completion_signal.type // ""' <<< "$policy")
+      if ! watch_err=$(piw_watch_pipelines "$policy" "$frozen_src"); then
+        reasons+=("$watch_err")
       fi
 
       # Bot findings disposition across all comment pages.
       if [ "$ai_mode" = bot ]; then
-        if ! comments_json=$(bitbucket-axi pr comments "$FM_PR_NUMBER" --json -R "$FM_PR_PATH" 2>/dev/null) || [ -z "$comments_json" ]; then
+        if ! comments_json=$(bitbucket-axi pr comments "$FM_PR_NUMBER" --json -R "$FM_PR_PATH" 2>/dev/null) ||
+           ! jq -e 'type == "array" and all(.[];
+             type == "object" and (.id | type) == "number"
+             and ((.deleted // false) | type) == "boolean"
+             and ((.resolved // false) | type) == "boolean"
+             and ((.user // {}) | type) == "object"
+             and ((.parent // {}) | type) == "object"
+             and ((.content // {}) | type) == "object"
+             and ((.content.raw // "") | type) == "string")' <<< "$comments_json" >/dev/null; then
           reasons+=("cannot read PR comments via bitbucket-axi pr comments --json")
         else
           bot_uuid=$(printf '%s' "$state_json" | jq -r '.policy.ai_review.bot_identity.uuid // ""')
@@ -824,8 +867,7 @@ EOF
           if [ "$sig_type" = comment_marker ]; then
             has_marker=$(printf '%s' "$comments_json" | jq -r \
               --arg bu "$bot_uuid" --arg bn "$bot_user" --arg bd "$bot_disp" --arg mk "$sig_marker" '
-              (if type == "object" and (.values | type) == "array" then .values elif type == "array" then . else [] end)
-              | map(select(
+              map(select(
                   ((.deleted // false) | not)
                   and (($bu != "" and (.user.uuid // "") == $bu)
                        or ($bn != "" and (.user.username // .user.nickname // "") == $bn)
@@ -837,7 +879,7 @@ EOF
           fi
           unresolved=$(printf '%s' "$comments_json" | jq -r \
             --arg bu "$bot_uuid" --arg bn "$bot_user" --arg bd "$bot_disp" --arg mk "$sig_marker" '
-            (if type == "object" and (.values | type) == "array" then .values elif type == "array" then . else [] end) as $all
+            . as $all
             | [ $all[] | select(
                 ((.deleted // false) | not)
                 and (($bu != "" and (.user.uuid // "") == $bu)
@@ -851,6 +893,7 @@ EOF
                 | ([ $all[] | select(
                     ((.deleted // false) | not)
                     and (.parent.id // null) == $fid
+                    and ((.user.uuid // .user.username // .user.nickname // .user.display_name // "") != "")
                     and (($bu == "" or (.user.uuid // "") != $bu)
                          and ($bn == "" or (.user.username // .user.nickname // "") != $bn)
                          and ($bd == "" or (.user.display_name // "") != $bd))
@@ -863,6 +906,50 @@ EOF
           fi
         fi
       fi
+
+      if [ "$sig_type" = commit_status ]; then
+        sig_name=$(jq -r '.ai_review.completion_signal.name' <<< "$policy")
+        if ! sig_status=$(fm_piw_commit_status "$FM_PR_PATH" "$FM_PR_NUMBER" "$frozen_src" "$sig_name" 2>/dev/null); then
+          reasons+=("cannot read AI review status '$sig_name' for $pr_url")
+        elif [ "$sig_status" != SUCCESSFUL ]; then
+          reasons+=("AI review status '$sig_name' on $frozen_src is $sig_status")
+        fi
+      fi
+
+      # The preceding watches can take time. Re-read the candidate and proof before reporting ready.
+      if ! live_pr=$(bitbucket-axi api "/repositories/$FM_PR_PATH/pullrequests/$FM_PR_NUMBER" --json 2>/dev/null) ||
+         ! live_body=$(piw_pr_body "$live_pr"); then
+        reasons+=("cannot read live PR and description for $pr_url")
+      else
+        live_state=$(jq -r '.state // ""' <<< "$live_pr")
+        live_src=$(piw_resolve_pr_commit "$live_pr" source "$wt" 2>/dev/null || true)
+        live_dest=$(piw_resolve_pr_commit "$live_pr" destination "$wt" 2>/dev/null || true)
+        [ "$live_state" = OPEN ] || reasons+=("PR state is $live_state, expected OPEN")
+        [ "$live_src" = "$frozen_src" ] || reasons+=("PR source commit changed ($live_src != $frozen_src)")
+        [ "$live_dest" = "$(jq -r '.destination_commit' <<< "$gen_json")" ] || reasons+=("PR destination commit moved")
+        if ! jq -e --argjson live "$live_pr" '
+            .source_branch == $live.source.branch.name and .destination_branch == $live.destination.branch.name
+          ' <<< "$gen_json" >/dev/null; then
+          reasons+=("PR source or destination branch changed")
+        fi
+        live_body_sha=$(fm_piw_sha256_text "$live_body")
+        [ "$live_body_sha" = "$(jq -r '.pr_body_sha256' <<< "$gen_json")" ] || reasons+=("PR description changed after review")
+      fi
+
+      frozen_proof=$(jq -r '.result_sha256' <<< "$gen_json")
+      snapshot_file=$(jq -r '.evidence_snapshot' <<< "$gen_json")
+      if ! piw_capture_result "$DATA/$id/result.md" ||
+         [ "$(fm_piw_sha256_file "$PIW_RESULT_DIR/proof")" != "$frozen_proof" ] ||
+         [ "$(fm_piw_sha256_file "$snapshot_file")" != "$frozen_proof" ]; then
+        reasons+=("submitted implementation evidence is missing or changed")
+      elif ! piw_recorded_history_intact "$state_json" ||
+           [ "$(fm_piw_sha256_file "$PIW_RESULT_DIR/history")" != "$(jq -r '.verdict_history[-1].history_sha256' <<< "$state_json")" ]; then
+        reasons+=("reviewer history changed or has an unrecorded verdict")
+      fi
+      brief_file="$DATA/$id/brief.md"
+      intent_sha=
+      [ ! -f "$brief_file" ] || intent_sha=$(fm_piw_sha256_file "$brief_file")
+      [ "$intent_sha" = "$(jq -r '.intent_sha256' <<< "$gen_json")" ] || reasons+=("task instructions changed after submission")
     fi
 
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)

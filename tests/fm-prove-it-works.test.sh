@@ -21,10 +21,24 @@ ORIGIN_DIR="$TMP/origin.git"
 mkdir -p "$STATE" "$DATA" "$CONFIG/prove-it-works" "$MOCK_BIN" "$SKILLS_DIR"
 
 # Create required skills in mock skill root.
-for s in principle-prove-it-works knock-off pr; do
+for s in go-pikachu knock-off pr principle-prove-it-works; do
   mkdir -p "$SKILLS_DIR/$s"
-  printf '# %s\n' "$s" > "$SKILLS_DIR/$s/SKILL.md"
+  printf '%s\n' '---' "name: $s" '---' "# $s" > "$SKILLS_DIR/$s/SKILL.md"
 done
+mkdir -p "$SKILLS_DIR/go-pikachu/references" "$SKILLS_DIR/go-pikachu/scripts" "$SKILLS_DIR/knock-off/scripts"
+printf '// fixture\n' > "$SKILLS_DIR/go-pikachu/scripts/init-result.mjs"
+printf '// fixture\n' > "$SKILLS_DIR/knock-off/scripts/check-evidence.mjs"
+cat > "$SKILLS_DIR/go-pikachu/references/contract.md" <<'EOF'
+Start with `/go-pikachu <absolute result.md path>`.
+
+## Why
+
+## How
+
+## Evidences
+
+## Reviewer verdict
+EOF
 
 # Create bare origin and local repo clone.
 git init --bare -b main "$ORIGIN_DIR" >/dev/null 2>&1
@@ -36,12 +50,15 @@ printf 'pipelines:\n  default:\n    - step:\n        name: test\n' > "$PROJ_DIR/
 git -C "$PROJ_DIR" add README.md bitbucket-pipelines.yml
 git -C "$PROJ_DIR" commit -m "init" >/dev/null 2>&1
 git -C "$PROJ_DIR" push -u origin main >/dev/null 2>&1
-git -C "$PROJ_DIR" remote set-url origin "https://bitbucket.org/acme/widget.git"
+git -C "$PROJ_DIR" remote set-url origin "ssh://git@ssh.bitbucket.org/acme/widget.git"
 DEST_SHA=$(git -C "$PROJ_DIR" rev-parse HEAD)
 
-# Feature branch & commit in worktree.
+# Feature branch and commit in a disposable clone of the fixture origin.
 WT="$TMP/wt"
-git -C "$PROJ_DIR" worktree add -b feat/piw-1 "$WT" >/dev/null 2>&1
+git clone "$ORIGIN_DIR" "$WT" >/dev/null 2>&1
+git -C "$WT" config user.email test@example.com
+git -C "$WT" config user.name Tester
+git -C "$WT" checkout -b feat/piw-1 >/dev/null 2>&1
 printf 'change\n' > "$WT/app.txt"
 git -C "$WT" add app.txt
 git -C "$WT" commit -m "feat: widget" >/dev/null 2>&1
@@ -63,7 +80,8 @@ printf '%s\n' "$SRC_SHA" > "$BB_MOCK_STATE/pr_src"
 printf 'main\n' > "$BB_MOCK_STATE/pr_dest_branch"
 printf '%s\n' "$DEST_SHA" > "$BB_MOCK_STATE/pr_dest"
 printf '## Summary\nWidget fix\n' > "$BB_MOCK_STATE/pr_body"
-printf '[]\n' > "$BB_MOCK_STATE/pipelines"
+printf '{"values":[]}\n' > "$BB_MOCK_STATE/pipelines"
+printf '{"values":[]}\n' > "$BB_MOCK_STATE/statuses"
 printf '[]\n' > "$BB_MOCK_STATE/comments"
 printf 'full\n' > "$BB_MOCK_STATE/cli_mode"
 
@@ -100,11 +118,30 @@ case "\$cmd" in
           --arg src "\$(cat "\$MOCK_STATE/pr_src")" \
           --arg db "\$(cat "\$MOCK_STATE/pr_dest_branch")" \
           --arg ds "\$(cat "\$MOCK_STATE/pr_dest")" \
-          --arg body "\$(cat "\$MOCK_STATE/pr_body")" \
-          '{state:\$st,source:{branch:{name:"feat/piw-1"},commit:{hash:\$src}},destination:{branch:{name:\$db},commit:{hash:\$ds}},description:\$body}'
+          --rawfile body "\$MOCK_STATE/pr_body" \
+          --argjson short "\$([ ! -e "\$MOCK_STATE/short_commits" ] && echo false || echo true)" \
+          'def hash: if \$short then .[:12] else . end;
+          {state:\$st,source:{branch:{name:"feat/piw-1"},commit:{hash:(\$src | hash)}},destination:{branch:{name:\$db},commit:{hash:(\$ds | hash)}},description:\$body,rendered:{description:{html:\$body}}}'
         exit 0 ;;
-      /repositories/acme/widget/pullrequests/42/pipelines)
+      /repositories/acme/widget/commit/*)
+        prefix=\${path##*/}
+        for side in src dest; do
+          sha=\$(cat "\$MOCK_STATE/pr_\$side")
+          case "\$sha" in "\$prefix"*) jq -cn --arg sha "\$sha" '{hash:\$sha}'; exit 0 ;; esac
+        done
+        exit 1 ;;
+      /repositories/acme/widget/pipelines)
         cat "\$MOCK_STATE/pipelines"
+        exit 0 ;;
+      /repositories/acme/widget/pullrequests/42/statuses)
+        [ ! -e "\$MOCK_STATE/status_read_failure" ] || exit 1
+        cat "\$MOCK_STATE/statuses"
+        if [ -e "\$MOCK_STATE/destination_after_status" ]; then
+          cp "\$MOCK_STATE/destination_after_status" "\$MOCK_STATE/pr_dest"
+        fi
+        exit 0 ;;
+      '/repositories/{repo-id}/pullrequests/42/statuses?page=2')
+        cat "\$MOCK_STATE/statuses_page_2"
         exit 0 ;;
     esac
     exit 1 ;;
@@ -117,27 +154,40 @@ case "\$cmd" in
       else
         echo "subcommands: list, view <id>, create, comments, reply, watch"
         echo "flags{view}: --full"
+        echo "  --json (array of comments from all pages)"
+        echo "  --parent <id>"
+        echo "  --selector <default|branch:<pattern>|custom:<pattern>|pull-requests:<pattern>>"
       fi
       exit 0
     fi
     case "\$sub" in
       list) echo "42, Widget fix"; exit 0 ;;
       view) cat "\$MOCK_STATE/pr_body"; exit 0 ;;
-      comments) cat "\$MOCK_STATE/comments"; exit 0 ;;
+      comments)
+        [ ! -e "\$MOCK_STATE/comments_read_failure" ] || exit 1
+        cat "\$MOCK_STATE/comments"
+        exit 0 ;;
       watch)
         sel=
         shift 2
         while [ "\$#" -gt 0 ]; do
           case "\$1" in
             --selector) sel=\${2:-}; shift 2 ;;
+            --json) exit 1 ;;
             *) shift ;;
           esac
         done
         if [ -f "\$MOCK_STATE/watch_override" ]; then
           cat "\$MOCK_STATE/watch_override"
         else
-          jq -cn --arg sel "\$sel" --arg sha "\$(cat "\$MOCK_STATE/pr_src")" \
-            '{selector:{pattern:\$sel},commit:{hash:\$sha},state:{name:"COMPLETED",result:{name:"SUCCESSFUL"}}}'
+          sha=\$(cat "\$MOCK_STATE/pr_src")
+          build=\$(jq -er --arg sel "\$sel" --arg sha "\$sha" '
+            [.values[] | select(.target.type == "pipeline_pullrequest_target" and .target.pullrequest.id == 42
+              and .target.commit.hash == \$sha and ((.target.selector.type + ":" + .target.selector.pattern) == \$sel))]
+            | select(length > 0) | max_by(.build_number)
+            | select(.state.name == "COMPLETED" and .state.result.name == "SUCCESSFUL") | .build_number
+          ' "\$MOCK_STATE/pipelines")
+          printf 'source:\n  branch: feat/piw-1\n  commit: %s\nresult: pass\npipelines[1]{selector,build,uuid,state,result}:\n  "%s",%s,"{pipeline-id}",completed,successful\n' "\$sha" "\$sel" "\$build"
         fi
         exit 0 ;;
     esac
@@ -167,7 +217,7 @@ out_yolo=$(bash "$ROOT/bin/fm-project-mode.sh" widget-yolo 2>/dev/null)
 
 bash "$ROOT/bin/fm-brief.sh" piw-1 widget --mode prove-it-works --forge bitbucket --branch-prefix feat/ >/dev/null
 grep -q '^Delivery contract: mode=prove-it-works forge=bitbucket$' "$DATA/piw-1/brief.md" || fail "brief missing prove-it-works contract"
-grep -q 'bitbucket-axi' "$DATA/piw-1/brief.md" || fail "brief missing bitbucket-axi rule"
+grep -Fq '/go-pikachu "'"$DATA/piw-1/result.md"'"' "$DATA/piw-1/brief.md" || fail "implementer startup must use the task result path"
 
 # Scout promotion to prove-it-works
 printf 'kind=scout\nproject=%s\nworktree=%s\n' "$PROJ_DIR" "$WT" > "$STATE/scout-piw.meta"
@@ -184,6 +234,7 @@ EOF
 bash "$ROOT/bin/fm-promote.sh" scout-piw --mode prove-it-works --yolo off --branch-prefix feat/ >/dev/null
 grep -q '^mode=prove-it-works$' "$STATE/scout-piw.meta" || fail "promoted meta missing mode=prove-it-works"
 grep -q '^Delivery contract: mode=prove-it-works forge=bitbucket$' "$DATA/scout-piw/ship-instructions.md" || fail "promoted instructions missing forge=bitbucket contract"
+grep -Fq '/go-pikachu "'"$DATA/scout-piw/result.md"'"' "$DATA/scout-piw/ship-instructions.md" || fail "promoted startup must use its own result path"
 pass "Scenario 1: registration, brief, and promotion enforce prove-it-works + bitbucket + manual landing"
 
 # --- Scenario 2: Preflight (missing skill, old CLI, invalid policy) ---
@@ -191,41 +242,90 @@ cat > "$CONFIG/prove-it-works/widget.json" <<'EOF'
 {
   "repository": "acme/widget",
   "destination": "main",
-  "required_selectors": ["test"],
+  "required_selectors": ["pull-requests:**"],
   "ai_review": {
     "mode": "bot",
-    "bot_identity": {"username": "ai-reviewer-bot"},
-    "completion_signal": {"type": "pipeline_selector", "selector": "ai-review"}
+    "bot_identity": {"uuid": "{67051a32-8804-4488-8504-e048a2adaaa1}"},
+    "completion_signal": {"type": "commit_status", "name": "AI Code Review - Review"}
   }
 }
 EOF
-bash "$ROOT/bin/fm-prove-it-works.sh" preflight widget --project-dir "$PROJ_DIR" --role implementer >/dev/null
-bash "$ROOT/bin/fm-prove-it-works.sh" preflight widget --project-dir "$PROJ_DIR" --role reviewer >/dev/null
+ci=$(bash "$ROOT/bin/fm-prove-it-works.sh" preflight widget --project-dir "$PROJ_DIR" --role implementer)
+jq -e '.checklist_timing == "after_request"' <<< "$ci" >/dev/null || fail "default timing must be after_request"
+ci=$(bash "$ROOT/bin/fm-prove-it-works.sh" preflight widget --project-dir "$PROJ_DIR" --role reviewer --checklist-timing pre_request)
+jq -e '.checklist_timing == "pre_request"' <<< "$ci" >/dev/null || fail "explicit pre_request timing must survive preflight"
 
-# Old CLI refused
-printf 'old\n' > "$BB_MOCK_STATE/cli_mode"
-! bash "$ROOT/bin/fm-prove-it-works.sh" preflight widget --project-dir "$PROJ_DIR" --role implementer >/dev/null 2>&1 || fail "old bitbucket-axi must fail preflight"
-printf 'full\n' > "$BB_MOCK_STATE/cli_mode"
+for role in implementer reviewer; do
+  printf 'old\n' > "$BB_MOCK_STATE/cli_mode"
+  out=$(bash "$ROOT/bin/fm-prove-it-works.sh" preflight widget --project-dir "$PROJ_DIR" --role "$role" 2>&1) && fail "old CLI passed $role preflight"
+  [[ $out == *"lacks 'api --json'"* ]] || fail "wrong old CLI diagnosis: $out"
+  printf 'full\n' > "$BB_MOCK_STATE/cli_mode"
 
-# Missing skill refused
+  mv "$SKILLS_DIR/go-pikachu" "$SKILLS_DIR/go-pikachu.bak"
+  out=$(bash "$ROOT/bin/fm-prove-it-works.sh" preflight widget --project-dir "$PROJ_DIR" --role "$role" 2>&1) && fail "missing go-pikachu passed $role preflight"
+  [[ $out == *"required skill 'go-pikachu'"* ]] || fail "wrong missing skill diagnosis: $out"
+  mv "$SKILLS_DIR/go-pikachu.bak" "$SKILLS_DIR/go-pikachu"
+
+  mv "$SKILLS_DIR/go-pikachu/references/contract.md" "$TMP/contract.md"
+  out=$(bash "$ROOT/bin/fm-prove-it-works.sh" preflight widget --project-dir "$PROJ_DIR" --role "$role" 2>&1) && fail "incompatible go-pikachu passed $role preflight"
+  [[ $out == *"lacks the callable shared result.md contract"* ]] || fail "wrong incompatible skill diagnosis: $out"
+  mv "$TMP/contract.md" "$SKILLS_DIR/go-pikachu/references/contract.md"
+done
+
 mv "$SKILLS_DIR/knock-off" "$SKILLS_DIR/knock-off.bak"
-! bash "$ROOT/bin/fm-prove-it-works.sh" preflight widget --project-dir "$PROJ_DIR" --role reviewer >/dev/null 2>&1 || fail "missing knock-off skill must fail reviewer preflight"
+out=$(bash "$ROOT/bin/fm-prove-it-works.sh" preflight widget --project-dir "$PROJ_DIR" --role reviewer 2>&1) && fail "missing knock-off passed reviewer preflight"
+[[ $out == *"required skill 'knock-off'"* ]] || fail "wrong reviewer diagnosis: $out"
 mv "$SKILLS_DIR/knock-off.bak" "$SKILLS_DIR/knock-off"
 
-# Invalid policy refused
-printf '{"repository":"bad"}\n' > "$CONFIG/prove-it-works/bad.json"
-! bash "$ROOT/bin/fm-prove-it-works.sh" preflight widget --project-dir "$PROJ_DIR" 2>/dev/null || true
-rm -f "$CONFIG/prove-it-works/bad.json"
-pass "Scenario 2: preflight catches missing skills, old CLI, and invalid policy"
+cp "$CONFIG/prove-it-works/widget.json" "$TMP/widget-policy.json"
+printf '{"repository":"bad"}\n' > "$CONFIG/prove-it-works/widget.json"
+out=$(bash "$ROOT/bin/fm-prove-it-works.sh" preflight widget --project-dir "$PROJ_DIR" 2>&1) && fail "invalid policy passed preflight"
+[[ $out == *"invalid prove-it-works policy"* ]] || fail "wrong invalid policy diagnosis: $out"
+cp "$TMP/widget-policy.json" "$CONFIG/prove-it-works/widget.json"
+pass "Scenario 2: both preflights enforce the CLI, shared skill contract, supporting skills, timing, and policy"
 
 # --- Scenario 3 & 4 & 5 & 6: Review lifecycle, pipelines, bot findings, rounds, and guards ---
 bash "$ROOT/bin/fm-prove-it-works.sh" init piw-1 --project widget --project-dir "$PROJ_DIR" >/dev/null
-printf 'Evidence for widget\n' > "$DATA/piw-1/result.md"
+RESULT="$DATA/piw-1/result.md"
+cat > "$RESULT" <<'EOF'
+# Widget
+
+## Why
+
+Widget should keep its value.
+
+## How
+
+Preserve input through refresh.
+
+## Evidences
+
+- Widget refresh artifact pending.
+
+## Reviewer verdict
+
+<!-- Reviewer appends one entry per submission. See the review round format in the workflow contract. -->
+EOF
 PR_URL="https://bitbucket.org/acme/widget/pull-requests/42"
+
+append_verdict() {  # <result> <request-json> <outcome> <stages-or->
+  printf '\n### Round %s\n\nFirstmate verdict: %s | rev-1 | %s | %s\n\nIndependent inspection of the submitted widget evidence.\n' \
+    "$(jq -r '.generation' <<< "$2")" "$(jq -r '.fingerprint' <<< "$2")" "$3" "$4" >> "$1"
+}
+
+piw() { bash "$ROOT/bin/fm-prove-it-works.sh" "$@"; }
 
 req1=$(bash "$ROOT/bin/fm-prove-it-works.sh" request piw-1 --pr-url "$PR_URL" --worktree "$WT" --submission-id sub-1)
 [ "$(printf '%s' "$req1" | jq -r '.generation')" = 1 ] || fail "expected generation 1"
 [ "$(printf '%s' "$req1" | jq -r '.needs_reviewer_assign')" = true ] || fail "expected needs_reviewer_assign=true"
+reviewer_start=$(jq -r '.reviewer_invocation' <<< "$req1")
+grep -Fq "$reviewer_start" "$DATA/piw-1/brief.md" || fail "implementer and reviewer starts must use the same path"
+[ "$(jq -r '.result_file' <<< "$req1")" = "$RESULT" ] || fail "reviewer must open the shared result"
+snapshot1=$(jq -r '.evidence_snapshot' <<< "$req1")
+grep -Fq 'Widget refresh artifact pending' "$snapshot1" || fail "first snapshot must preserve pending evidence"
+! grep -q '^## Reviewer verdict' "$snapshot1" || fail "reviewer history leaked into implementation snapshot"
+[ ! -w "$snapshot1" ] || fail "implementation snapshot must be read-only"
+cmp -s "$BB_MOCK_STATE/pr_body" "$(jq -r '.pr_description_snapshot' <<< "$req1")" || fail "snapshot must preserve exact PR Markdown including final newline"
 
 # Duplicate submission reuses generation 1
 req1_dup=$(bash "$ROOT/bin/fm-prove-it-works.sh" request piw-1 --pr-url "$PR_URL" --worktree "$WT" --submission-id sub-1)
@@ -237,89 +337,159 @@ req1_dup=$(bash "$ROOT/bin/fm-prove-it-works.sh" request piw-1 --pr-url "$PR_URL
 bash "$ROOT/bin/fm-prove-it-works.sh" assign-reviewer piw-1 --reviewer-id rev-1 >/dev/null
 ! bash "$ROOT/bin/fm-prove-it-works.sh" verdict piw-1 --generation 1 --reviewer-id piw-1 --outcome pass >/dev/null 2>&1 || fail "author verdict must be refused"
 
-# blocked/inconclusive consume 0 rounds
-v_blk=$(bash "$ROOT/bin/fm-prove-it-works.sh" verdict piw-1 --generation 1 --reviewer-id rev-1 --outcome blocked)
-[ "$(printf '%s' "$v_blk" | jq -r '.task_rounds_used')" = 0 ] || fail "blocked must consume 0 rounds"
+! piw verdict piw-1 --generation 1 --reviewer-id rev-1 --outcome pass >/dev/null 2>&1 || fail "pass must require an appended verdict"
+cp "$RESULT" "$TMP/initial-result"
+wrong_request=$(jq -c '.fingerprint = "wrong-candidate"' <<< "$req1")
+append_verdict "$RESULT" "$wrong_request" pass -
+! piw verdict piw-1 --generation 1 --reviewer-id rev-1 --outcome pass >/dev/null 2>&1 || fail "wrong candidate verdict passed"
+cp "$TMP/initial-result" "$RESULT"
 
-# fail consumes 1 task round + failed stage rounds
-v_fail=$(bash "$ROOT/bin/fm-prove-it-works.sh" verdict piw-1 --generation 1 --reviewer-id rev-1 --outcome fail --failed-stages intent_scope,pr_body)
-[ "$(printf '%s' "$v_fail" | jq -r '.task_rounds_used')" = 1 ] || fail "fail must consume 1 task round"
-[ "$(printf '%s' "$v_fail" | jq -r '.stage_rounds_used.intent_scope')" = 1 ] || fail "intent_scope round must increment"
+append_verdict "$RESULT" "$req1" blocked -
+v_blk=$(piw verdict piw-1 --generation 1 --reviewer-id rev-1 --outcome blocked)
+jq -e '.task_rounds_used == 0' <<< "$v_blk" >/dev/null || fail "blocked must consume 0 rounds"
+append_verdict "$RESULT" "$req1" fail acceptance_evidence,pr_body
+v_fail=$(piw verdict piw-1 --generation 1 --reviewer-id rev-1 --outcome fail --failed-stages pr_body,acceptance_evidence)
+jq -e '.task_rounds_used == 1 and .stage_rounds_used.acceptance_evidence == 1' <<< "$v_fail" >/dev/null || fail "failure must consume one task and failed-stage round"
+v_fail_dup=$(piw verdict piw-1 --generation 1 --reviewer-id rev-1 --outcome fail --failed-stages acceptance_evidence,pr_body)
+jq -e '.duplicate' <<< "$v_fail_dup" >/dev/null || fail "duplicate verdict must be idempotent"
+review_only=$(piw request piw-1 --pr-url "$PR_URL" --worktree "$WT")
+jq -e --arg f "$(jq -r '.fingerprint' <<< "$req1")" '.reused and .generation == 1 and .fingerprint == $f' <<< "$review_only" >/dev/null || fail "reviewer append must preserve proof identity"
 
-# Duplicate verdict on same generation is idempotent
-v_fail_dup=$(bash "$ROOT/bin/fm-prove-it-works.sh" verdict piw-1 --generation 1 --reviewer-id rev-1 --outcome fail --failed-stages intent_scope,pr_body)
-[ "$(printf '%s' "$v_fail_dup" | jq -r '.duplicate')" = true ] || fail "duplicate verdict must be idempotent"
+# A proof-only resubmission advances the generation on the same PR and commit.
+awk '{ sub(/artifact pending/, "artifact captured at evidence/widget.png"); print }' "$RESULT" > "$TMP/updated-result"
+cp "$TMP/updated-result" "$RESULT"
+! piw request piw-1 --pr-url "$PR_URL" --worktree "$WT" --submission-id sub-1 >/dev/null 2>&1 || fail "changed proof reused a prior submission ID"
+req2=$(piw request piw-1 --pr-url "$PR_URL" --worktree "$WT" --submission-id sub-2)
+jq -e --arg sha "$SRC_SHA" '.generation == 2 and .source_commit == $sha and .reviewer_task_id == "rev-1"' <<< "$req2" >/dev/null || fail "resubmission must retain the candidate commit and reviewer"
+[ "$(grep -c '^### Round 1$' "$RESULT")" -eq 2 ] || fail "resubmission discarded reviewer entries"
+grep -Fq 'artifact pending' "$snapshot1" || fail "resubmission mutated the first snapshot"
 
-# New commit -> generation 2; stale generation 1 verdict has no effect
-printf 'fix\n' >> "$WT/app.txt"
-git -C "$WT" add app.txt
-git -C "$WT" commit -m "fix: address review" >/dev/null 2>&1
-SRC_SHA=$(git -C "$WT" rev-parse HEAD)
-printf '%s\n' "$SRC_SHA" > "$BB_MOCK_STATE/pr_src"
-req2=$(bash "$ROOT/bin/fm-prove-it-works.sh" request piw-1 --pr-url "$PR_URL" --worktree "$WT" --submission-id sub-2)
-[ "$(printf '%s' "$req2" | jq -r '.generation')" = 2 ] || fail "expected generation 2"
+append_verdict "$RESULT" "$req1" pass -
+v_stale=$(piw verdict piw-1 --generation 1 --reviewer-id rev-1 --outcome pass)
+jq -e '.stale_generation and (.ready | not) and .task_rounds_used == 1' <<< "$v_stale" >/dev/null || fail "stale pass must stay historical"
+cp "$RESULT" "$TMP/before-pass"
+append_verdict "$RESULT" "$req2" pass -
+awk '{ sub(/artifact captured/, "artifact replaced"); print }' "$RESULT" > "$TMP/edited-result"
+cp "$TMP/edited-result" "$RESULT"
+! piw verdict piw-1 --generation 2 --reviewer-id rev-1 --outcome pass >/dev/null 2>&1 || fail "pass approved proof changed after submission"
+cp "$TMP/before-pass" "$RESULT"
+append_verdict "$RESULT" "$req2" pass -
+piw verdict piw-1 --generation 2 --reviewer-id rev-1 --outcome pass >/dev/null
 
-v_stale=$(bash "$ROOT/bin/fm-prove-it-works.sh" verdict piw-1 --generation 1 --reviewer-id rev-1 --outcome pass)
-[ "$(printf '%s' "$v_stale" | jq -r '.stale_generation')" = true ] || fail "stale generation verdict must be flagged stale"
-[ "$(printf '%s' "$v_stale" | jq -r '.ready')" = false ] || fail "stale verdict must not make PR ready"
+expect_unready() {  # <expected reason substring>
+  local result
+  if result=$(piw check-ready piw-1 --worktree "$WT"); then
+    fail "unexpected readiness, expected $1"
+  fi
+  jq -e --arg reason "$1" '.ready == false and any(.unready_reasons[]; contains($reason))' <<< "$result" >/dev/null || fail "missing reason $1 in $result"
+  piw status piw-1 | jq -e '.ready == false' >/dev/null || fail "read failure left stored readiness true"
+}
 
-# Pass requires verification.md
-! bash "$ROOT/bin/fm-prove-it-works.sh" verdict piw-1 --generation 2 --reviewer-id rev-1 --outcome pass >/dev/null 2>&1 || fail "pass without verification.md must fail"
-printf 'Independent verification passed\n' > "$DATA/piw-1/verification.md"
-bash "$ROOT/bin/fm-prove-it-works.sh" verdict piw-1 --generation 2 --reviewer-id rev-1 --outcome pass >/dev/null
+write_pipeline() {  # <name> <latest outcome>
+  jq -cn --arg sha "$SRC_SHA" --arg pattern "$1" --arg result "$2" '
+    {values: ([1, 2] | map({build_number: ., target: {type:"pipeline_pullrequest_target", pullrequest:{id:42},
+       selector:{type:"pull-requests",pattern:$pattern}, commit:{hash:$sha}},
+       state:{name:"COMPLETED",result:{name:(if . == 1 then "SUCCESSFUL" else $result end)}}}))}
+  ' > "$BB_MOCK_STATE/pipelines"
+}
 
-# Pipeline missing / failed keeps unready
-! bash "$ROOT/bin/fm-prove-it-works.sh" check-ready piw-1 --worktree "$WT" >/dev/null 2>&1 || fail "missing pipelines must keep PR unready"
+write_status() {  # <head> <latest state>
+  jq -cn --arg sha "$1" --arg state "$2" '
+    def link: {commit:{href:("https://api.bitbucket.org/2.0/repositories/acme/widget/commit/" + $sha)}};
+    {values:[
+      {name:"AI Code Review - Review",key:"cr-42-old",state:"SUCCESSFUL",created_on:"2026-11-01T12:00:00Z",updated_on:"2026-11-01T12:00:01Z",links:link},
+      {name:"AI Code Review - Review",key:"cr-42-new",state:$state,created_on:"2026-11-01T12:01:00.123+00:00",updated_on:"2026-11-01T12:02:00.123+00:00",links:link},
+      {name:"Pipeline - pullrequests: **",key:"prs:**:main",state:"SUCCESSFUL",links:link}
+    ]}
+  ' > "$BB_MOCK_STATE/statuses"
+}
 
-# Newer failed attempt on exact commit overrides older passing attempt
-jq -cn --arg sha "$SRC_SHA" '[
-  {build_number: 1, target:{selector:{pattern:"test"},commit:{hash:$sha}}, state:{name:"COMPLETED", result:{name:"SUCCESSFUL"}}},
-  {build_number: 2, target:{selector:{pattern:"test"},commit:{hash:$sha}}, state:{name:"COMPLETED", result:{name:"FAILED"}}},
-  {build_number: 3, target:{selector:{pattern:"ai-review"},commit:{hash:$sha}}, state:{name:"COMPLETED", result:{name:"SUCCESSFUL"}}}
-]' > "$BB_MOCK_STATE/pipelines"
-! bash "$ROOT/bin/fm-prove-it-works.sh" check-ready piw-1 --worktree "$WT" >/dev/null 2>&1 || fail "newer failed pipeline must keep PR unready"
+write_status "$SRC_SHA" SUCCESSFUL
+expect_unready 'native PR pipeline pull-requests:** did not pass'
+write_pipeline '**' FAILED
+expect_unready 'native PR pipeline pull-requests:** did not pass'
+write_pipeline '**' SUCCESSFUL
+piw watch-pipelines piw-1 --worktree "$WT" >/dev/null
 
-# Passing newest pipelines, but unresolved bot finding on page 2 keeps unready
-jq -cn --arg sha "$SRC_SHA" '[
-  {build_number: 4, target:{selector:{pattern:"test"},commit:{hash:$sha}}, state:{name:"COMPLETED", result:{name:"SUCCESSFUL"}}},
-  {build_number: 3, target:{selector:{pattern:"ai-review"},commit:{hash:$sha}}, state:{name:"COMPLETED", result:{name:"SUCCESSFUL"}}}
-]' > "$BB_MOCK_STATE/pipelines"
-jq -cn '[{id: 101, user:{username:"ai-reviewer-bot"}, content:{raw:"Null check missing"}, resolved:false}]' > "$BB_MOCK_STATE/comments"
-! bash "$ROOT/bin/fm-prove-it-works.sh" check-ready piw-1 --worktree "$WT" >/dev/null 2>&1 || fail "unresolved bot finding must keep PR unready"
-
-# Threaded reply from PR owner resolves bot finding -> ready=true
-jq -cn '[
-  {id: 101, user:{username:"ai-reviewer-bot"}, content:{raw:"Null check missing"}, resolved:false},
-  {id: 102, parent:{id:101}, user:{username:"dev"}, content:{raw:"Guarded by upstream validator"}}
-]' > "$BB_MOCK_STATE/comments"
-
-# Native pr watch must reject a moved head
-jq -cn '{selector:{pattern:"test"},commit:{hash:"0000000000000000000000000000000000000000"},state:{name:"COMPLETED",result:{name:"SUCCESSFUL"}}}' > "$BB_MOCK_STATE/watch_override"
-! bash "$ROOT/bin/fm-prove-it-works.sh" watch-pipelines piw-1 --worktree "$WT" >/dev/null 2>&1 || fail "pr watch returning moved head must be refused"
+printf 'source:\n  commit: %s\nresult: pass\npipelines[1]{selector,build,uuid,state,result}:\n  "pull-requests:**",2,"{id}",completed,successful\n' "$DEST_SHA" > "$BB_MOCK_STATE/watch_override"
+expect_unready 'pr watch returned head'
 rm -f "$BB_MOCK_STATE/watch_override"
-bash "$ROOT/bin/fm-prove-it-works.sh" watch-pipelines piw-1 --worktree "$WT" >/dev/null
+
+write_status "$DEST_SHA" SUCCESSFUL
+expect_unready 'is MISSING'
+printf '{"values":[]}\n' > "$BB_MOCK_STATE/statuses"
+expect_unready 'is MISSING'
+write_status "$SRC_SHA" FAILED
+expect_unready 'is FAILED'
+# A newer update of the same status key is on page two.
+jq '.values[1] | .state = "SUCCESSFUL" | .updated_on = "2026-11-01T12:03:00Z" | {values:[.]}' "$BB_MOCK_STATE/statuses" > "$BB_MOCK_STATE/statuses_page_2"
+jq '.next = "https://api.bitbucket.org/2.0/repositories/{repo-id}/pullrequests/42/statuses?page=2"' "$BB_MOCK_STATE/statuses" > "$TMP/statuses-page-1"
+cp "$TMP/statuses-page-1" "$BB_MOCK_STATE/statuses"
+piw check-ready piw-1 --worktree "$WT" >/dev/null
+# A failing later status attempt invalidates a previously ready candidate.
+write_status "$SRC_SHA" FAILED
+expect_unready 'is FAILED'
+write_status "$SRC_SHA" SUCCESSFUL
+piw check-ready piw-1 --worktree "$WT" >/dev/null
+touch "$BB_MOCK_STATE/status_read_failure"
+expect_unready 'cannot read AI review status'
+rm -f "$BB_MOCK_STATE/status_read_failure"
+
+touch "$BB_MOCK_STATE/comments_read_failure"
+expect_unready 'cannot read PR comments'
+rm -f "$BB_MOCK_STATE/comments_read_failure"
+printf '[{"id":101,"content":{"raw":true}}]\n' > "$BB_MOCK_STATE/comments"
+expect_unready 'cannot read PR comments'
+cat > "$BB_MOCK_STATE/comments" <<'EOF'
+[
+  {"id":101,"user":{"uuid":"{67051a32-8804-4488-8504-e048a2adaaa1}"},"content":{"raw":"Null check missing"},"resolved":false},
+  {"id":103,"parent":{"id":100},"user":{"username":"dev"},"content":{"raw":"Wrong thread"}},
+  {"id":104,"parent":{"id":101},"user":{"username":"dev"},"deleted":true,"content":{"raw":"Deleted reply"}}
+]
+EOF
+expect_unready 'unresolved AI bot findings: 101'
+jq '. + [{id:102,parent:{id:101},user:{username:"dev"},content:{raw:"Guarded by upstream validator"}}]' "$BB_MOCK_STATE/comments" > "$TMP/replied-comments"
+cp "$TMP/replied-comments" "$BB_MOCK_STATE/comments"
+piw check-ready piw-1 --worktree "$WT" >/dev/null
 
 # Direct worker-to-worker delivery + same-message replay after interruption
-# Exercise against a real guarded Herdr lab session when herdr is available.
-if command -v herdr >/dev/null 2>&1; then
-  HERDR_LAB_HELPER="$ROOT/bin/fm-herdr-lab.sh"
-  HERDR_LAB_SESSION=$("$HERDR_LAB_HELPER" name piw-life)
+# The lab is opt-in because the guard requires a known running fleet session.
+if [ "${FM_PIW_LIVE_HERDR:-0}" = 1 ]; then
+  HERDR_LAB_HELPER=${FM_PIW_HERDR_LAB_HELPER:-$ROOT/bin/fm-herdr-lab.sh}
+  HERDR_LAB_SESSION=$("$HERDR_LAB_HELPER" name prove-it-works-pikachu)
+  export HERDR_LAB_HELPER HERDR_LAB_SESSION
+  export FM_HERDR_LAB_STATE_DIR="$TMP/herdr-lab"
   herdr_cleanup() {
-    "$HERDR_LAB_HELPER" teardown "$HERDR_LAB_SESSION" >/dev/null 2>&1 || true
+    local rc=$?
+    if [ -f "$FM_HERDR_LAB_STATE_DIR/$HERDR_LAB_SESSION.fleet-state.json" ] || [ "${LAB_PROVISIONED:-0}" = 1 ]; then
+      "$HERDR_LAB_HELPER" teardown "$HERDR_LAB_SESSION" || rc=1
+    fi
     rm -rf -- "$TMP"
+    exit "$rc"
   }
   trap herdr_cleanup EXIT
   "$HERDR_LAB_HELPER" provision "$HERDR_LAB_SESSION" >/dev/null
-  LAB_PANE_ID=$("$HERDR_LAB_HELPER" run "$HERDR_LAB_SESSION" pane list --json 2>/dev/null | jq -r '(if type == "array" then .[0].id else .panes[0].id end) // ""' || true)
-  if [ -z "$LAB_PANE_ID" ]; then
-    LAB_PANE_ID=$("$HERDR_LAB_HELPER" run "$HERDR_LAB_SESSION" pane list 2>/dev/null | awk 'NR==1{print $1}' || true)
-  fi
-  [ -n "$LAB_PANE_ID" ] || fail "guarded Herdr lab returned no pane id"
+  LAB_PROVISIONED=1
+  LAB_WORKSPACE=$("$HERDR_LAB_HELPER" run "$HERDR_LAB_SESSION" workspace create --cwd "$TMP" --label 'Proof review fixture' --no-focus | jq -er '.result.workspace.workspace_id')
+  LAB_AUTHOR_PANE=$("$HERDR_LAB_HELPER" run "$HERDR_LAB_SESSION" tab create --workspace "$LAB_WORKSPACE" --cwd "$TMP" --label Implementer --no-focus | jq -er '.result.root_pane.pane_id')
+  LAB_REVIEWER_PANE=$("$HERDR_LAB_HELPER" run "$HERDR_LAB_SESSION" tab create --workspace "$LAB_WORKSPACE" --cwd "$TMP" --label Reviewer --no-focus | jq -er '.result.root_pane.pane_id')
+  [ "$LAB_AUTHOR_PANE" != "$LAB_REVIEWER_PANE" ] || fail "guarded lab must give workers distinct endpoints"
+  cat > "$MOCK_BIN/guarded-herdr" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+args=("$@")
+count=${#args[@]}
+[ "$count" -ge 3 ] && [ "${args[count-2]}" = --session ] && [ "${args[count-1]}" = "$HERDR_LAB_SESSION" ] || exit 1
+exec "$HERDR_LAB_HELPER" run "$HERDR_LAB_SESSION" "${args[@]:0:count-2}"
+EOF
+  chmod +x "$MOCK_BIN/guarded-herdr"
+  export FM_BACKEND_HERDR_BIN="$MOCK_BIN/guarded-herdr"
+  export FM_BACKEND_HERDR_CLIENT_SESSION="$HERDR_LAB_SESSION"
   mkdir -p "$STATE/piw-1.inbox" "$STATE/rev-1.inbox"
   printf 'kind=ship\nproject=%s\nworktree=%s\nharness=codex\nbackend=herdr\nwindow=%s:%s\nherdr_session=%s\nherdr_pane_id=%s\n' \
-    "$PROJ_DIR" "$WT" "$HERDR_LAB_SESSION" "$LAB_PANE_ID" "$HERDR_LAB_SESSION" "$LAB_PANE_ID" > "$STATE/piw-1.meta"
+    "$PROJ_DIR" "$WT" "$HERDR_LAB_SESSION" "$LAB_AUTHOR_PANE" "$HERDR_LAB_SESSION" "$LAB_AUTHOR_PANE" > "$STATE/piw-1.meta"
   printf 'kind=scout\nproject=%s\nworktree=%s\nharness=codex\nbackend=herdr\nwindow=%s:%s\nherdr_session=%s\nherdr_pane_id=%s\n' \
-    "$PROJ_DIR" "$TMP/rev-wt" "$HERDR_LAB_SESSION" "$LAB_PANE_ID" "$HERDR_LAB_SESSION" "$LAB_PANE_ID" > "$STATE/rev-1.meta"
+    "$PROJ_DIR" "$TMP/rev-wt" "$HERDR_LAB_SESSION" "$LAB_REVIEWER_PANE" "$HERDR_LAB_SESSION" "$LAB_REVIEWER_PANE" > "$STATE/rev-1.meta"
   chmod 600 "$STATE/piw-1.meta" "$STATE/rev-1.meta"
 
   ! FM_PIW_DELIVER_DRY_FAIL=1 bash "$ROOT/bin/fm-prove-it-works.sh" deliver piw-1 --direction to-implementer --generation 1 --message "Finding F1: guard null" >/dev/null 2>&1 || fail "simulated delivery failure must exit non-zero"
@@ -331,18 +501,61 @@ if command -v herdr >/dev/null 2>&1; then
   [ "$(printf '%s' "$del_rev" | jq -r '.delivered')" = true ] || fail "direct delivery to reviewer must succeed"
   grep -q 'Resubmission gen 2' "$STATE/rev-1.inbox"/*.msg || fail "resubmission must land in reviewer inbox"
 
-  "$HERDR_LAB_HELPER" teardown "$HERDR_LAB_SESSION" >/dev/null
-  trap 'rm -rf -- "$TMP"' EXIT
+  replayed=$(piw deliver piw-1 --direction to-reviewer --generation 2 --message 'Resubmission gen 2')
+  jq -e '.delivered and .replayed' <<< "$replayed" >/dev/null || fail "request replay must return existing delivery"
+  [ "$(find "$STATE/rev-1.inbox" -maxdepth 1 -name '*.msg' | wc -l | tr -d ' ')" -eq 1 ] || fail "replay duplicated the reviewer message"
+  piw status piw-1 | jq -e '.task_rounds_used == 1 and (.delivery_history | length) == 2' >/dev/null || fail "delivery replay altered round or delivery history"
   pass "Scenario 8: guarded Herdr lab direct worker-to-worker delivery and same-message replay work"
 fi
 
-ready_out=$(bash "$ROOT/bin/fm-prove-it-works.sh" check-ready piw-1 --worktree "$WT")
-[ "$(printf '%s' "$ready_out" | jq -r '.ready')" = true ] || fail "expected ready=true, got $ready_out"
+printf '%s\n' "$SRC_SHA" > "$BB_MOCK_STATE/destination_after_status"
+expect_unready 'PR destination commit moved'
+rm -f "$BB_MOCK_STATE/destination_after_status"
+printf '%s\n' "$DEST_SHA" > "$BB_MOCK_STATE/pr_dest"
+piw check-ready piw-1 --worktree "$WT" >/dev/null
+printf 'Edited description\n' > "$BB_MOCK_STATE/pr_body"
+expect_unready 'PR description changed after review'
+printf '## Summary\nWidget fix\n' > "$BB_MOCK_STATE/pr_body"
+cp "$RESULT" "$TMP/accepted-result"
+awk '{ sub(/artifact captured/, "artifact replaced"); print }' "$TMP/accepted-result" > "$RESULT"
+expect_unready 'submitted implementation evidence is missing or changed'
+awk '{ sub(/Independent inspection/, "Changed reviewer history"); print }' "$TMP/accepted-result" > "$RESULT"
+expect_unready 'reviewer history changed'
+! piw request piw-1 --pr-url "$PR_URL" --worktree "$WT" >/dev/null 2>&1 || fail "resubmission changed reviewer history"
+cp "$TMP/accepted-result" "$RESULT"
+touch "$BB_MOCK_STATE/short_commits"
+piw check-ready piw-1 >/dev/null
+rm -f "$BB_MOCK_STATE/short_commits"
+pass "Scenarios 3–6: exact generation, review history, latest pipeline and AI status, bot threads, and final recheck"
 
-# Changing PR body or destination after acceptance revokes readiness
-printf 'Edited PR body\n' > "$BB_MOCK_STATE/pr_body"
-! bash "$ROOT/bin/fm-prove-it-works.sh" check-ready piw-1 --worktree "$WT" >/dev/null 2>&1 || fail "PR body edit must revoke readiness"
-pass "Scenarios 3, 4, 5, 6: pipelines, bot findings, round accounting, and readiness invalidation work"
+# Existing AI completion variants still use their own signals and require bot dispositions.
+for signal in pipeline_selector comment_marker; do
+  legacy_id="piw-$signal"
+  mkdir -p "$DATA/$legacy_id"
+  cp "$TMP/initial-result" "$DATA/$legacy_id/result.md"
+  jq --arg kind "$signal" '.required_selectors = ["**"]
+    | .ai_review.completion_signal = (if $kind == "pipeline_selector"
+      then {type: $kind, selector: "ai-review"}
+      else {type: $kind, marker: "Review complete"} end)' "$TMP/widget-policy.json" > "$CONFIG/prove-it-works/widget.json"
+  piw init "$legacy_id" --project widget --project-dir "$PROJ_DIR" >/dev/null
+  legacy_req=$(piw request "$legacy_id" --pr-url "$PR_URL" --worktree "$WT")
+  piw assign-reviewer "$legacy_id" --reviewer-id rev-1 >/dev/null
+  append_verdict "$DATA/$legacy_id/result.md" "$legacy_req" pass -
+  piw verdict "$legacy_id" --generation 1 --reviewer-id rev-1 --outcome pass >/dev/null
+  if out=$(piw check-ready "$legacy_id" --worktree "$WT"); then fail "$signal completion passed without its signal"; fi
+  case "$signal" in
+    pipeline_selector)
+      jq -e 'any(.unready_reasons[]; contains("ai-review"))' <<< "$out" >/dev/null || fail "missing legacy pipeline reason"
+      jq '.values += [(.values[0] | .target.selector.pattern = "ai-review")]' "$BB_MOCK_STATE/pipelines" > "$TMP/legacy-pipelines"
+      cp "$TMP/legacy-pipelines" "$BB_MOCK_STATE/pipelines" ;;
+    comment_marker)
+      jq -e 'any(.unready_reasons[]; contains("completion marker"))' <<< "$out" >/dev/null || fail "missing legacy marker reason"
+      jq '. + [{id:105,user:{uuid:"{67051a32-8804-4488-8504-e048a2adaaa1}"},content:{raw:"Review complete"}}]' "$BB_MOCK_STATE/comments" > "$TMP/legacy-comments"
+      cp "$TMP/legacy-comments" "$BB_MOCK_STATE/comments" ;;
+  esac
+  piw check-ready "$legacy_id" --worktree "$WT" >/dev/null
+done
+pass "Legacy pipeline and comment-marker completion policies still gate readiness"
 
 # --- Scenario 7: Bitbucket PR parser, poll, merge refusal, and teardown ---
 # shellcheck source=bin/fm-pr-lib.sh

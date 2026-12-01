@@ -3934,7 +3934,12 @@ The shared staleness proof lives in `bin/fm-lock-lib.sh`, which both `fm-teardow
 
 Each project registered in `prove-it-works` mode stores its private Bitbucket Cloud policy under `config/prove-it-works/<project>.json` and is parsed as JSON data.
 The policy requires `repository` (`<workspace>/<repo>`), `destination` (target branch), `required_selectors` (array of Bitbucket pipeline selector strings), and `ai_review`.
-When `ai_review.mode` is `bot`, `ai_review.bot_identity` must specify at least one of `uuid`, `username`, or `display_name`, and `ai_review.completion_signal` must specify either `pipeline_selector` with `selector` or `comment_marker` with `marker`.
+Native selectors use `default`, `branch:<pattern>`, `custom:<pattern>`, or `pull-requests:<pattern>`.
+A legacy bare pattern must resolve to one native selector on the candidate.
+When `ai_review.mode` is `bot`, `ai_review.bot_identity` must specify at least one of `uuid`, `username`, or `display_name`.
+Set `ai_review.completion_signal` to `pipeline_selector` with `selector`, `comment_marker` with `marker`, or `commit_status` with the exact status `name`.
+Use `commit_status` for an AI review published separately from the native pipeline.
+It requires the latest trusted status for the PR source commit to be successful, along with the required native pipelines and bot finding dispositions.
 When `ai_review.mode` is `none`, `ai_review.no_review_evidence` must name the repository evidence supporting the absence of an AI review pipeline.
 Optional `checklist_timing` defaults to `after_request` and accepts `pre_request` per task.
 Optional `limits.max_task_rounds` and `limits.max_stage_rounds` each default to `10`.

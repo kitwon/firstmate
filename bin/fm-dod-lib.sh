@@ -698,7 +698,7 @@ It authorizes no merge: the configured merge authority decides that on this same
 EOF
 }
 
-fm_dod_block() {  # <mode> <task-id> [branch] [<forge>] [<base>] [<consent>] [<pr>] [<closes>]
+fm_dod_block() {  # <mode> <task-id> [branch] [<forge>] [<base>] [<consent>] [<pr>] [<closes>] [<data-dir>]
   local mode=$1 id=$2 forge=${4:-none} base=${5:-} consent=${6:-} pr=${7:-auto} closes=${8:-}
   local branch=${3:-$(fm_default_ship_branch_prefix)$id} pr_base='' nm_base='' nm_closes='' nm_closes_manual='' contract_closes='' base_q contract_forge='' contract_consent='' forge_cli=gh-axi draft_check draft_hold adapter
   fm_forge_valid_for_mode "$forge" "$mode" fm_dod_block || return 1
@@ -844,16 +844,21 @@ Do NOT run /no-mistakes. The configured merge authority decides whether to merge
 EOF
       ;;
     prove-it-works:bitbucket)
+      local result_path="${9:-${FM_DATA_OVERRIDE:-${FM_HOME:-$FM_ROOT}/data}}/$id/result.md"
       cat <<EOF
 # Definition of done
 Delivery contract: mode=prove-it-works$contract_forge$contract_consent
 Ship branch: $branch
 This task ships **prove-it-works** on Bitbucket Cloud with manual landing.
 The task is complete only when committed on your branch.
-1. Invoke \`principle-prove-it-works\` for real-artifact inspection and \`pr\` for the pull request body from its current template.
-2. Exercise the real change, record initial evidence in \`data/$id/result.md\`, and when \`pre_request\` is specified in your spec, execute the full acceptance checklist before requesting review.
+1. Start with \`/go-pikachu "$result_path"\` and use \`pr\` for the pull request description.
+2. Exercise the real change and fill \`## Why\`, \`## How\`, and \`## Evidences\` in that result.
+   With the default \`after_request\` timing, mark outstanding checklist rows pending, then complete the checklist and resubmit the evidence after the first request is saved.
+   With \`pre_request\`, complete the checklist before the first request.
+   Preserve \`## Reviewer verdict\` and its history when updating evidence.
 3. Push a clean commit on \`$branch\`, open or update your Bitbucket PR using \`bitbucket-axi\`$pr_base, read the written description back via \`bitbucket-axi pr view <id> --full\`, check required pipelines, and fix or reply on known bot findings.
-4. Request initial review by appending \`done [at=<epoch>]: review requested for PR {url}\` (full \`https://bitbucket.org/<workspace>/<repo>/pull-requests/<id>\` URL) to the status file and stopping.
+4. Request initial review by appending \`done [at=<epoch>]: review requested for PR {url}\` (full \`https://bitbucket.org/<workspace>/<repo>/pull-requests/<id>\` URL) to the status file.
+   Wait for confirmation that the initial request was saved before updating its evidence.
 5. Firstmate assigns one independent reviewer (\`knock-off\`). Routine findings from the reviewer arrive directly in your steering inbox; after remediating or replying on bot threads and pushing a clean commit, deliver your resubmission directly to the assigned reviewer's steering inbox via \`bin/fm-prove-it-works.sh request\` and \`deliver --direction to-reviewer\` (and escalate to Firstmate only on a genuine blocker or exhausted round limit).
 Do NOT run /no-mistakes and do NOT merge the PR. Once Firstmate confirms readiness, an authorized human lands the PR manually on Bitbucket.
 EOF

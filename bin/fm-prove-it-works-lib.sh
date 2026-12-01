@@ -2,7 +2,7 @@
 # Shared policy, preflight, and review-lifecycle helpers for prove-it-works mode.
 # Sourced by bin/fm-prove-it-works.sh. All mutable state lives under
 # $STATE/<task-id>.piw-review.json (locked via .piw-review-<id>.lock) and
-# immutable generation snapshots live under $DATA/<task-id>/snapshots/.
+# generation snapshots live beside the working result and under its snapshots/.
 
 _FM_PIW_LIB_DIR="$(d=${BASH_SOURCE[0]%/*}; [ "$d" != "${BASH_SOURCE[0]}" ] || d=.; cd "${d:-/}" && pwd)"
 
@@ -46,8 +46,8 @@ fm_piw_bitbucket_slug_from_remote() {  # <url>
       slug=${url#*bitbucket.org/} ;;
     git@bitbucket.org:*)
       slug=${url#git@bitbucket.org:} ;;
-    ssh://git@bitbucket.org/*)
-      slug=${url#ssh://git@bitbucket.org/} ;;
+    ssh://git@bitbucket.org/*|ssh://git@ssh.bitbucket.org/*)
+      slug=${url#*bitbucket.org/} ;;
     *)
       return 1 ;;
   esac
@@ -81,7 +81,7 @@ fm_piw_policy_read_normalized() {  # <policy-file> [<project-dir>] [<checklist-o
         error("policy.destination must be a non-empty branch name")
       else . end
     | if (.required_selectors | type) != "array"
-        or any(.required_selectors[]; (type != "string") or (length == 0)) then
+        or any(.required_selectors[]; (type != "string") or (length == 0) or test("[\\r\\n]")) then
         error("policy.required_selectors must be an array of non-empty strings")
       else . end
     | if (.ai_review | type) != "object" then
@@ -93,11 +93,13 @@ fm_piw_policy_read_normalized() {  # <policy-file> [<project-dir>] [<checklist-o
             and (.ai_review.bot_identity.display_name // "") == "") then
           error("policy.ai_review.bot_identity requires uuid, username, or display_name")
         elif (.ai_review.completion_signal.type == "pipeline_selector"
-              and ((.ai_review.completion_signal.selector // "") != "")) then .
+              and (.ai_review.completion_signal.selector | type == "string" and length > 0 and (test("[\\r\\n]") | not))) then .
         elif (.ai_review.completion_signal.type == "comment_marker"
-              and ((.ai_review.completion_signal.marker // "") != "")) then .
+              and (.ai_review.completion_signal.marker | type == "string" and length > 0)) then .
+        elif (.ai_review.completion_signal.type == "commit_status"
+              and (.ai_review.completion_signal.name | type == "string" and length > 0)) then .
         else
-          error("policy.ai_review.completion_signal must specify pipeline_selector+selector or comment_marker+marker")
+          error("policy.ai_review.completion_signal must specify pipeline_selector+selector, comment_marker+marker, or commit_status+name")
         end
       elif .ai_review.mode == "none" then
         if ((.ai_review.no_review_evidence // "") | type) != "string"
@@ -131,8 +133,10 @@ fm_piw_policy_read_normalized() {  # <policy-file> [<project-dir>] [<checklist-o
         error("policy.limits must be positive integers")
       else . end
     | if (.timeouts.pipeline_register_seconds | type) != "number" or .timeouts.pipeline_register_seconds < 1
+         or .timeouts.pipeline_register_seconds > 86400
+         or (.timeouts.pipeline_register_seconds | floor) != .timeouts.pipeline_register_seconds
          or (.timeouts.bot_publish_seconds | type) != "number" or .timeouts.bot_publish_seconds < 1 then
-        error("policy.timeouts must be positive integers")
+        error("policy.timeouts must be positive; pipeline_register_seconds must be an integer up to 86400")
       else . end
   ' "$policy_file" 2>&1); then
     echo "error: invalid prove-it-works policy ($policy_file): $norm" >&2
@@ -168,32 +172,58 @@ fm_piw_policy_read_normalized() {  # <policy-file> [<project-dir>] [<checklist-o
   printf '%s\n' "$norm"
 }
 
-# Check whether a skill directory contains <skill>/SKILL.md in any search root.
-fm_piw_skill_present() {  # <skill-name> <project-dir>
+# Return the first installed definition so a shadowed skill cannot satisfy preflight.
+fm_piw_skill_path() {  # <skill-name> <project-dir>
   local skill=$1 project_dir=${2:-} dir dirs=()
   if [ -n "${FM_PIW_SKILL_DIRS:-}" ]; then
     IFS=: read -r -a dirs <<< "$FM_PIW_SKILL_DIRS"
   else
-    [ -z "$project_dir" ] || dirs+=("$project_dir/.agents/skills")
-    dirs+=("${HOME:-}/.agents/skills" "${HOME:-}/.claude/skills" "${FM_ROOT:-}/skills" "${FM_ROOT:-}/.agents/skills")
+    [ -z "$project_dir" ] || dirs+=("$project_dir/.agents/skills" "$project_dir/.claude/skills" "$project_dir/.pi/skills")
+    dirs+=("${HOME:-}/.agents/skills" "${HOME:-}/.claude/skills" "${PI_CODING_AGENT_DIR:-${HOME:-}/.pi/agent}/skills" "${FM_ROOT:-}/skills" "${FM_ROOT:-}/.agents/skills")
   fi
   for dir in "${dirs[@]}"; do
     [ -n "$dir" ] || continue
-    if [ -f "$dir/$skill/SKILL.md" ]; then
+    if [ -e "$dir/$skill/SKILL.md" ]; then
+      [ -s "$dir/$skill/SKILL.md" ] && [ -r "$dir/$skill/SKILL.md" ] || return 1
+      printf '%s\n' "$dir/$skill/SKILL.md"
       return 0
     fi
   done
   return 1
 }
 
+fm_piw_skill_callable() {  # <skill-name> <SKILL.md path>
+  awk -v skill="$1" '
+    NR == 1 { if ($0 != "---") exit 1; next }
+    /^---$/ { closed = 1; exit }
+    $1 == "name:" && $2 == skill { named = 1 }
+    $1 == "user-invocable:" && $2 == "false" { disabled = 1 }
+    END { if (!closed || !named || disabled) exit 1 }
+  ' "$2"
+}
+
+fm_piw_go_pikachu_compatible() {  # <SKILL.md path>
+  local skill=$1 contract=${1%/*}/references/contract.md
+  # Check the published interface rather than a package version or its install path.
+  [ -r "$contract" ] &&
+    node --check "${skill%/*}/scripts/init-result.mjs" >/dev/null 2>&1 &&
+    grep -Eq '/go-pikachu[[:blank:]]+<[^>]*result\.md[^>]*>' "$skill" "$contract" &&
+    awk '
+      /^## Why[[:space:]]*$/ { why = 1 }
+      /^## How[[:space:]]*$/ { how = 1 }
+      /^## Evidences[[:space:]]*$/ { evidence = 1 }
+      /^## Reviewer verdict[[:space:]]*$/ { review = 1 }
+      END { if (!(why && how && evidence && review)) exit 1 }
+    ' "$contract"
+}
+
 # Check bitbucket-axi binary, required subcommands/flags, auth, and repo access.
-fm_piw_check_bitbucket_cli() {  # <repository> [<role>]
-  local repo=$1 role=${2:-implementer} help_root help_pr help_api repo_json
+fm_piw_check_bitbucket_cli() {  # <repository>
+  local repo=$1 help_api help_pr repo_json
   if ! command -v bitbucket-axi >/dev/null 2>&1; then
     echo "blocked: bitbucket-axi is not on PATH (resolve with 'mise which bitbucket-axi' or install bitbucket-axi)" >&2
     return 1
   fi
-  help_root=$(bitbucket-axi --help 2>&1 || true)
   help_api=$(bitbucket-axi api --help 2>&1 || true)
   help_pr=$(bitbucket-axi pr --help 2>&1 || true)
   if ! printf '%s' "$help_api" | grep -q -- '--json'; then
@@ -218,16 +248,10 @@ fm_piw_check_bitbucket_cli() {  # <repository> [<role>]
       echo "blocked: installed bitbucket-axi lacks 'pr watch'; upgrade bitbucket-axi on this host" >&2
       return 1 ;;
   esac
-  if [ "$role" = implementer ]; then
-    case "$help_pr" in
-      *reply*) ;;
-      *)
-        echo "blocked: installed bitbucket-axi lacks 'pr reply' command; upgrade bitbucket-axi on this host" >&2
-        return 1 ;;
-    esac
-  fi
-  if [ -z "$help_root" ]; then
-    echo "blocked: bitbucket-axi --help returned empty output" >&2
+  if ! printf '%s\n' "$help_pr" | grep -E '^[[:space:]]*--json.*(all pages|all comment pages)' >/dev/null ||
+     ! printf '%s\n' "$help_pr" | grep -q -- '--parent' ||
+     ! printf '%s\n' "$help_pr" | grep -q -- 'pull-requests:<pattern>'; then
+    echo "blocked: installed bitbucket-axi lacks paginated comment JSON, threaded replies, or native PR watch selectors; upgrade bitbucket-axi on this host" >&2
     return 1
   fi
   if ! bitbucket-axi config status >/dev/null 2>&1; then
@@ -249,10 +273,70 @@ fm_piw_check_bitbucket_cli() {  # <repository> [<role>]
   return 0
 }
 
+# Read all pages of a Bitbucket collection. Only follow native Bitbucket v2 repository links.
+fm_piw_bitbucket_values() {  # <repo-api-path> [api arguments for first page]
+  local path=$1 page next seen=$'\n'
+  shift
+  while [ -n "$path" ]; do
+    case "$seen" in *$'\n'"$path"$'\n'*) return 1 ;; esac
+    seen+="$path"$'\n'
+    page=$(bitbucket-axi api "$path" --json "$@") || return 1
+    set --
+    jq -ce 'select((.values | type) == "array") | .values' <<< "$page" || return 1
+    next=$(jq -er '.next // "" | strings' <<< "$page") || return 1
+    case "$next" in
+      '') return 0 ;;
+      https://api.bitbucket.org/2.0/repositories/*) path=${next#https://api.bitbucket.org/2.0} ;;
+      *) return 1 ;;
+    esac
+  done
+}
+
+# Existing policies may use a bare selector pattern. Qualify it against this PR's own builds.
+fm_piw_resolve_pipeline_selector() {  # <repo> <pr-num> <full-head> <bare-selector>
+  local pages
+  pages=$(fm_piw_bitbucket_values "/repositories/$1/pipelines" --field "target.commit.hash=$3") || return 1
+  jq -ser --argjson pr "$2" --arg sha "$3" --arg pattern "$4" '
+    [ .[][] | .target | select(.type == "pipeline_pullrequest_target" and .pullrequest.id == $pr and .commit.hash == $sha)
+      | .selector | select(.pattern == $pattern)
+      | if .type == "pull-requests" then "pull-requests:" + .pattern
+        elif .type == "branches" then "branch:" + .pattern
+        elif .type == "custom" then "custom:" + .pattern
+        else empty end ]
+    | unique | select(length == 1) | .[0]' <<< "$pages"
+}
+
+fm_piw_commit_status() {  # <repo> <pr-num> <full-head> <exact-status-name>
+  local pages
+  pages=$(fm_piw_bitbucket_values "/repositories/$1/pullrequests/$2/statuses") || return 1
+  jq -ser --arg sha "$3" --arg name "$4" '
+    # Bitbucket emits UTC with optional fractional seconds and either UTC suffix.
+    def timekey:
+      capture("^(?<seconds>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:[.](?<fraction>[0-9]{1,9}))?(?:Z|[+]00:00)$") as $t
+      | $t.seconds + ((($t.fraction // "") + "000000000")[:9]);
+    def commit:
+      (.links.commit.href // "") | capture("^https://api[.]bitbucket[.]org/2[.]0/repositories/[^/]+/[^/]+/commit/(?<hash>[0-9a-f]{40})/?$").hash;
+    [ .[][] | select(.name == $name) | . + {head: ([commit][0] // null)} ]
+    | if any(.[]; .head == null) then "UNATTRIBUTED"
+      else map(select(.head == $sha))
+        | if length == 0 then "MISSING"
+          else map(. + {created: ([.created_on | strings | timekey][0] // null), updated: ([.updated_on | strings | timekey][0] // null)})
+            | if any(.[]; .created == null or .updated == null or (.key | type != "string" or length == 0)) then "INVALID"
+              else group_by(.key)
+                | map((map(.updated) | max) as $updated | map(select(.updated == $updated)))
+                | add
+                | (map(.created) | max) as $created
+                | map(select(.created == $created) | .state // "UNKNOWN") | unique
+                | if length == 1 then .[0] else "CONFLICTING" end
+              end
+          end
+      end' <<< "$pages"
+}
+
 # Verify full preflight for prove-it-works mode. Prints normalized policy JSON on success.
 fm_piw_preflight() {  # <fm-root> <fm-home> <config-dir> <project-name> <project-dir> [<role>] [<checklist-timing>]
   local fm_root=$1 fm_home=$2 config=$3 project=$4 project_dir=$5 role=${6:-implementer} checklist=${7:-}
-  local posture_line mode yolo forge policy_file policy_json repo skill required_skills=()
+  local posture_line mode yolo forge policy_file policy_json repo skill skill_path required_skills=()
   if ! posture_line=$(FM_HOME="$fm_home" FM_CONFIG_OVERRIDE="$config" "$fm_root/bin/fm-project-mode.sh" "$project" 2>&1); then
     echo "blocked: project '$project' posture invalid: $posture_line" >&2
     return 1
@@ -279,17 +363,33 @@ EOF
   policy_file=$(fm_piw_policy_path "$config" "$project")
   policy_json=$(fm_piw_policy_read_normalized "$policy_file" "$project_dir" "$checklist") || return 1
   repo=$(printf '%s' "$policy_json" | jq -r '.repository')
-  fm_piw_check_bitbucket_cli "$repo" "$role" || return 1
+  fm_piw_check_bitbucket_cli "$repo" || return 1
+  if ! command -v node >/dev/null 2>&1; then
+    echo "blocked: Node.js is required to run the Bounce House evidence tools" >&2
+    return 1
+  fi
   case "$role" in
-    implementer) required_skills=(principle-prove-it-works pr) ;;
-    reviewer)    required_skills=(knock-off pr) ;;
+    implementer) required_skills=(go-pikachu principle-prove-it-works pr) ;;
+    reviewer)    required_skills=(go-pikachu knock-off pr) ;;
     *)
       echo "error: unknown preflight role '$role' (expected implementer or reviewer)" >&2
       return 1 ;;
   esac
   for skill in "${required_skills[@]}"; do
-    if ! fm_piw_skill_present "$skill" "$project_dir"; then
+    if ! skill_path=$(fm_piw_skill_path "$skill" "$project_dir"); then
       echo "blocked: required skill '$skill' is not available in the $role worker environment" >&2
+      return 1
+    fi
+    if ! fm_piw_skill_callable "$skill" "$skill_path"; then
+      echo "blocked: $role skill '$skill' at $skill_path is not callable" >&2
+      return 1
+    fi
+    if [ "$skill" = go-pikachu ] && ! fm_piw_go_pikachu_compatible "$skill_path"; then
+      echo "blocked: $role go-pikachu at $skill_path lacks the callable shared result.md contract; upgrade Bounce House" >&2
+      return 1
+    fi
+    if [ "$skill" = knock-off ] && ! node --check "${skill_path%/*}/scripts/check-evidence.mjs" >/dev/null 2>&1; then
+      echo "blocked: reviewer knock-off at $skill_path lacks a runnable evidence checker; upgrade Bounce House" >&2
       return 1
     fi
   done
