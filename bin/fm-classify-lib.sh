@@ -334,6 +334,21 @@ status_is_captain_relevant() {
   _fm_classify_matches "$unstamped" "${FM_CAPTAIN_RE:-$FM_CLASSIFY_CAPTAIN_RE_DEFAULT}"
 }
 
+# 0 when a paused line carries the structured "[wait=job]" tag: the worker
+# declared a wait for its own running background job, so nothing may stop its
+# agent (bin/fm-park.sh refuses). The tag counts before the first colon of the
+# unstamped line or as the first thing after it; the note text is never searched.
+status_is_job_wait() {  # <status-line>
+  local __fm_jw_unstamped __fm_jw_note
+  _fm_status_unstamped "$1" __fm_jw_unstamped
+  status_is_paused "$__fm_jw_unstamped" || return 1
+  case "${__fm_jw_unstamped%%:*}" in *\[wait=job\]*) return 0 ;; esac
+  case "$__fm_jw_unstamped" in *:*) ;; *) return 1 ;; esac
+  __fm_jw_note=${__fm_jw_unstamped#*:}
+  __fm_jw_note=${__fm_jw_note#"${__fm_jw_note%%[![:space:]]*}"}
+  case "$__fm_jw_note" in \[wait=job\]*) return 0 ;; *) return 1 ;; esac
+}
+
 # 0 if a status line's leading verb is the pause verb (paused: <reason>). A pure
 # read of the line itself, so the daemon's classify_stale can reuse the last line
 # it already read without a fm-crew-state.sh call. Matches only the verb before the
@@ -2461,6 +2476,17 @@ status_open_activities() {  # <status-file-or-dash>
 window_to_task() {
   local w=$1 state=${2:-${STATE:-${FM_STATE_OVERRIDE:-}}} meta mw mt t3_thread t line
   if [ -n "$state" ]; then
+    # A caller-built window->meta index (bin/fm-backend.sh) answers without
+    # rescanning every meta. Its hit is re-read against the same window,
+    # terminal, or thread rule the scan below applies, and a miss or a stale
+    # hit falls through to that scan, so the answer is the scan's.
+    if command -v fm_backend_meta_index_lookup >/dev/null 2>&1 \
+      && fm_backend_meta_index_lookup "$w" "$state" any; then
+      t=${FM_BACKEND_META_INDEX_HIT##*/}
+      t=${t%.meta}
+      printf '%s' "$t"
+      return 0
+    fi
     for meta in "$state"/*.meta; do
       [ -e "$meta" ] || continue
       # The last endpoint values, read in one pass without the
