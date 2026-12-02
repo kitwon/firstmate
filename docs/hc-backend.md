@@ -51,9 +51,7 @@ A contradictory marker set (for example another surface's marker alongside the a
 When a live hc terminal is present but no usable hc toolchain resolves (an executable `FM_HC_BIN`, or `herdr-core`/`hc` on `PATH` reporting `hc x.y.z` at or above the adapter's verified minimum, plus `jq` - the same version gate the spawn's container check applies), detection does not switch and a notice names the missing piece instead; a bare terminal marker set is still never a detection.
 An auto-detected hc prints a stderr notice naming the winning signal and how to opt out; [Task shape and metadata](#task-shape-and-metadata) owns its task record.
 
-When the spawn runs inside a live app-projected terminal, the worker becomes a native sub-agent of that terminal instead of a new space or tab.
-The app nests sub-agents under their parent in both Agents sort modes, so the worker appears in the captain's window without the app ever being started by Firstmate.
-An explicit `FM_HC_SPACE` keeps the older space/tab projection and does not parent the worker.
+Auto-detected hc spawns carry the same `herdr.space`/`herdr.tab` labels an explicit hc spawn does, so workers appear in the captain's window without the app ever being started by Firstmate.
 The app is local GUI presentation only; detection reads the terminal's core-side label without requiring a live app window, so a surviving labeled terminal can still select hc after the GUI closes.
 Nothing here changes the remote `herdr` path.
 
@@ -64,32 +62,18 @@ Two limits apply to auto-detection specifically:
 
 ## Task shape and metadata
 
-Each task is one hc terminal running the user's login shell in the project directory, with `--outlive-parent --no-notify` so its lifetime does not depend on the caller.
+Each task is one hc terminal running the user's login shell in the project directory, started with `--no-parent --outlive-parent --no-notify` so it is independent of whichever hc terminal Firstmate itself runs in.
 On a native-Windows bash host, where `uname -s` matches `MINGW*`, `MSYS*`, or `CYGWIN*`, that shell is the host's bash started as a login shell (`cygpath -w /usr/bin/bash` with `-l`), because `bin/fm-spawn.sh` types bash commands into the terminal and hc's own default shell there is not bash.
 Under Git for Windows that bash is Git Bash, and it starts in the project directory; see the Windows row in [`verification/runtime-backends.md`](verification/runtime-backends.md#hc) and the MSYS2 and Cygwin limit below.
 If `cygpath` cannot resolve that path, task creation refuses before calling hc.
-Its placement has three cases:
-
-- Inside a live app-projected terminal owned by this home, the task is a native sub-agent: the spawn passes `--parent <that terminal>` instead of `--no-parent`, and the app nests it under the owning Firstmate terminal in both Agents sort modes.
-- With `FM_HC_SPACE` set, the task is independent (`--no-parent`) and projects into that space, preserving the older shared-space behavior.
-- With no verified parent and no explicit space, the task is independent (`--no-parent`) and carries no `herdr.space` or `herdr.tab` label, so headless Core keeps working and the app does not project it.
-
-Every task terminal carries these labels:
+The terminal carries these labels:
 
 | Label | Value | Purpose |
 | --- | --- | --- |
 | `firstmate.task` | `fm-<id>` | Task identity checked before input or close. |
 | `firstmate.home` | `<hometag>` from `bin/fm-backend-hometag-lib.sh` | Keeps two homes with the same task id apart. |
-
-Only an explicit `FM_HC_SPACE` adds projection:
-
-| Label | Value | Purpose |
-| --- | --- | --- |
-| `herdr.space` | `FM_HC_SPACE` | Groups the task in the named Herdr.app space. |
-| `herdr.tab` | `<hometag>-fm-<id>` | One Herdr.app tab per task inside that space. |
-
-A sub-agent's core `name` is a slug of the backlog title, or of the task id when the title is missing, so the app has a readable row label.
-The name is limited to 32 lowercase characters from `a-z`, `0-9`, `-`, and `_`, so a long title is shortened and may carry a numeric suffix when another live terminal already uses it.
+| `herdr.space` | `FM_HC_SPACE`, default `fm-<hometag>` | Groups a home's tasks in one Herdr.app space. |
+| `herdr.tab` | `<hometag>-fm-<id>` | One Herdr.app tab per task. |
 
 ```text
 backend=hc
@@ -111,7 +95,7 @@ An input, capture, or close that carries the task label refuses a terminal whose
 | Operation | hc command |
 | --- | --- |
 | Container ensure | `hc server status` plus the `hello` generation handshake over `hc connect` |
-| Create task | `hc run --bg --outlive-parent --no-notify --cwd <project>` plus `--parent <terminal> --name <slug>` for an app sub-agent, or `--no-parent` for an independent task, plus `<host-bash> -l` on Windows |
+| Create task | `hc run --bg --no-parent --outlive-parent --no-notify --cwd <project> --label ...`, plus `<host-bash> -l` on Windows |
 | Capture | `hc read --lines <n>` |
 | Visible capture | `hc read --lines 0` |
 | Send a line and submit | `hc send` |
@@ -136,16 +120,8 @@ An input, capture, or close that carries the task label refuses a terminal whose
 - On a native-Windows host, only Git for Windows is measured starting the worker shell in the project directory.
   A standalone MSYS2 or Cygwin bash is unmeasured: their stock login profile changes to the home directory unless `CHERE_INVOKING` is set, and Firstmate does not set it.
 - A worker inherits `HC_SESSION`, `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET`, and `HC_SCOPE` from its terminal, and the `config/launch-env-allowlist` floor keeps them; whether a real harness then reports native status under Firstmate's launch is not verified.
-- Naming a Herdr.app space still needs the app window and is not done.
-  A sub-agent does not need a space of its own: the app nests it under the owning terminal's space, and the terminal's core `name` labels the row.
-  An independent task with no explicit `FM_HC_SPACE` carries no projection labels and therefore stays out of the app window; use `FM_HC_SPACE` for a headless or app-unaware launch that must appear in a chosen space.
-- A sub-agent's parent relationship only groups and labels it; it does not make the worker depend on the parent's life.
-  `--outlive-parent` keeps it running when the parent's program exits, but the app's explicit `terminal.kill` on the parent ends unspared sub-agents recursively.
-  When the parent terminal itself disappears, its surviving children keep running but the app tree no longer lists them because it filters children by a live parent.
-  Give a sub-agent a pane or an explicit `herdr.space` when it must survive that deliberate recursive kill.
-- The core name is not the full backlog title: it is a 1-32 character lowercase slug, so the app row may show a shortened title, while the full title stays in the backlog and task record.
-- A worker already running when this behavior reaches a home keeps its existing place; a normal spawn or relaunch creates a new parented terminal, while an already-running parentless terminal is not moved.
-- A sub-agent has no pane until opened: clicking its row focuses it when it reports as an agent, and otherwise opens a peek pane for it.
+- Naming a Herdr.app space needs the app window and is not done.
+  The `herdr.space`/`herdr.tab` label contract above is the app's documented bridge (its window projects labeled terminals as spaces/tabs and keeps unlabeled ones hidden), verified against a real window: [`verification/runtime-backends.md`](verification/runtime-backends.md#hc) records the live exercise.
 - hc has no event stream this adapter consumes; supervision polls like tmux.
 
 ## Tests
@@ -154,7 +130,6 @@ An input, capture, or close that carries the task label refuses a terminal whose
 `tests/fm-backend-hc-liveness-live-e2e.test.sh` is the default-on live guard: it launches every installed harness bare in a private core and requires `alive`.
 `tests/fm-backend-hc-smoke.test.sh` drives the real binary in an isolated lab; [`bin/fm-hc-lab.sh`](../bin/fm-hc-lab.sh) owns the isolation and metadata-tripwire contract, and [`tests/hc-test-safety.sh`](../tests/hc-test-safety.sh) owns guarded test teardown.
 `tests/fm-backend-hc-appdetect-smoke.test.sh` runs a real `bin/fm-spawn.sh` spawn in the same kind of lab for the app-terminal and explicit cases, and checks that a live app window never selects hc for a marker-less process and starts nothing for a session with no running core.
-It also checks that the spawned task's core parent is the app-terminal stand-in, that it carries no `herdr.space`/`herdr.tab` label, and that its name is a valid slug.
 The smokes skip when no resolved Core binary or `jq` is available; provisioning and teardown failures fail the test.
 For CI coverage, see [`configuration.md`](configuration.md#runtime-backend-configbackend--fm_backend); the workflow requires `jq` and rejects the `hc not found` skip.
 [`bin/fm-hc-ci-cleanup.sh`](../bin/fm-hc-ci-cleanup.sh) owns job-end cleanup mechanics.

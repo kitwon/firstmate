@@ -37,26 +37,12 @@ case "$cmd" in
     IFS= read -r _req || true
     printf '{"jsonrpc":"2.0","id":1,"result":{"generation":%s}}\n' "${FAKE_HC_GENERATION:-1}"
     ;;
-  ls)
-    # The name pre-check asks without labels; duplicate probes ask with them.
-    if printf '%s\n' "$@" | grep -q -- '--label'; then
-      cat "$D/ls.json" 2>/dev/null || printf '{"terminals":[]}\n'
-    else
-      cat "$D/names.json" 2>/dev/null || printf '{"terminals":[]}\n'
-    fi ;;
-  run)
-    if [ -f "$D/run-fail" ]; then
-      cat "$D/run-fail"
-      rm -f "$D/run-fail"
-      exit 1
-    fi
-    cat "$D/run.json" ;;
+  ls) cat "$D/ls.json" 2>/dev/null || printf '{"terminals":[]}\n' ;;
+  run) cat "$D/run.json" ;;
   get)
-    addr=$2
-    [ "$addr" = "--json" ] && addr=$3
-    [ -f "$D/$addr.exit" ] && exit "$(cat "$D/$addr.exit")"
-    [ -f "$D/$addr.json" ] || { printf '{"error":{"kind":"not_found"}}\n' >&2; exit 3; }
-    cat "$D/$addr.json"
+    [ -f "$D/$last.exit" ] && exit "$(cat "$D/$last.exit")"
+    [ -f "$D/$last.json" ] || { printf '{"error":{"kind":"not_found"}}\n' >&2; exit 3; }
+    cat "$D/$last.json"
     ;;
   rm) [ -e "$D/rm-sticks" ] || rm -f "$D/$last.json"; printf '{}\n' ;;
   read) printf 'screen of %s\n' "$last" ;;
@@ -98,7 +84,7 @@ hc_shell() {  # <script>
       '"$1"
 }
 
-# write_terminal <dir> <address> <state> <task-label> <home> <fg-name> <fg-argv0>
+# terminal_json <address> <state> <task-label> <home> <fg-name> <fg-argv0>
 write_terminal() {
   jq -n --arg a "$2" --arg s "$3" --arg t "$4" --arg h "$5" --arg n "$6" --arg v "$7" '
     {address: $a, state: $s, labels: {"firstmate.task": $t, "firstmate.home": $h},
@@ -135,208 +121,23 @@ test_hc_is_spawn_capable_and_needs_app_signals() {
   pass "hc: spawn-capable, detects only on the Herdr app signals, with its tool set"
 }
 
-# start_live_sock <path>: park a real listening unix socket for parent probes.
-start_live_sock() {
-  python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(5); time.sleep(30)' "$1" >/dev/null 2>&1 &
-  echo $!
-}
-
-# wait_sock <path>
-wait_sock() {
-  local i
-  for i in 1 2 3 4 5 6 7 8 9 10; do
-    [ -S "$1" ] && return 0
-    sleep 0.1
-  done
-  return 1
-}
-
-test_create_task_defaults_to_unprojected_independent_terminal() {
+test_create_task_is_independent_labeled_and_refuses_duplicates() {
   local out tag
   setup_case create
   printf '{"address":"t9"}\n' > "$D/run.json"
-  out=$(hc_shell 'fm_backend_hc_create_task fmtest fm-a1 /proj "Fix the widget"')
+  out=$(hc_shell 'fm_backend_hc_create_task fmtest fm-a1 /proj')
   assert_equals "$out" t9 "create_task prints the new address"
   tag=$(hometag_of)
   out=$(grep $'\x1frun\x1f' "$D/log")
   for want in HC_SESSION=fmtest --no-parent --outlive-parent --no-notify $'--cwd\x1f/proj' \
-    "firstmate.task=fm-a1" "firstmate.home=$tag"; do
+    "firstmate.task=fm-a1" "firstmate.home=$tag" "herdr.space=fm-$tag" "herdr.tab=$tag-fm-a1"; do
     assert_contains "$out" "$want" "hc run must carry $want"
   done
-  assert_not_contains "$out" "herdr.space" "a default task must not project a space"
-  assert_not_contains "$out" "herdr.tab" "a default task must not project a tab"
-  assert_not_contains "$out" $'--parent\x1f' "a default task with no app parent must not name one"
-  assert_not_contains "$out" $'--name\x1f' "a task with no verified parent needs no name"
   printf '{"terminals":[{"address":"t9"}]}\n' > "$D/ls.json"
   : > "$D/log"
   expect_refused hc_shell 'fm_backend_hc_create_task fmtest fm-a1 /proj'
   assert_not_contains "$(cat "$D/log")" $'\x1frun\x1f' "a live duplicate must not start a second terminal"
-  pass "hc: a default task is independent and unprojected, and a duplicate is refused"
-}
-
-test_create_task_parents_under_verified_app_terminal() {
-  local out tag sock pid run_line
-  command -v python3 >/dev/null || { echo 'skip: python3 unavailable for unix-socket probe'; return 0; }
-  setup_case parent
-  printf '{"address":"t9"}\n' > "$D/run.json"
-  printf '{"terminals":[]}\n' > "$D/ls.json"
-  printf '%s\n' '{"state":"live","labels":{"herdr.space":"sp-owning"}}' > "$D/t20.json"
-  sock=/tmp/fm-hc-parent-$$.sock
-  pid=$(start_live_sock "$sock")
-  wait_sock "$sock" || fail "parent socket did not start"
-  out=$(HC_TERMINAL_ID=t20 HC_TERMINAL_SOCKET="$sock" FM_HC_SOCKET="$sock" \
-    hc_shell 'fm_backend_hc_create_task fmtest fm-a1 /proj "Fix the widget"')
-  assert_equals "$out" t9 "a verified parent must not prevent the child from starting"
-  tag=$(hometag_of)
-  run_line=$(grep $'\x1frun\x1f' "$D/log")
-  for want in $'--parent\x1ft20' $'--name\x1ffix-the-widget' --outlive-parent --no-notify \
-    "firstmate.task=fm-a1" "firstmate.home=$tag"; do
-    assert_contains "$run_line" "$want" "hc run must carry $want"
-  done
-  assert_not_contains "$run_line" "herdr.space" "a child must not project a space"
-  assert_not_contains "$run_line" "herdr.tab" "a child must not project a tab"
-  assert_not_contains "$run_line" $'--no-parent' "a verified parent must suppress --no-parent"
-  kill "$pid" 2>/dev/null || true
-  rm -f "$sock"
-  pass "hc: a verified app terminal becomes the parent, and the title becomes a valid name"
-}
-
-test_create_task_names_from_task_id_without_title() {
-  local out run_line
-  command -v python3 >/dev/null || { echo 'skip: python3 unavailable for unix-socket probe'; return 0; }
-  setup_case no-title
-  printf '{"address":"t9"}\n' > "$D/run.json"
-  printf '{"terminals":[]}\n' > "$D/ls.json"
-  printf '%s\n' '{"state":"live","labels":{"herdr.space":"sp-owning"}}' > "$D/t20.json"
-  sock=/tmp/fm-hc-no-title-$$.sock
-  pid=$(start_live_sock "$sock")
-  wait_sock "$sock" || fail "no-title socket did not start"
-  out=$(HC_TERMINAL_ID=t20 HC_TERMINAL_SOCKET="$sock" FM_HC_SOCKET="$sock" \
-    hc_shell 'fm_backend_hc_create_task fmtest fm-a1 /proj')
-  assert_equals "$out" t9 "a missing title must not prevent the child from starting"
-  run_line=$(grep $'\x1frun\x1f' "$D/log")
-  assert_contains "$run_line" $'--name\x1ffm-a1' "a missing title must fall back to the task label"
-  kill "$pid" 2>/dev/null || true
-  rm -f "$sock"
-  pass "hc: a missing backlog title falls back to the task label"
-}
-
-test_create_task_avoids_id_shaped_names() {
-  local out run_line
-  setup_case id-shape
-  printf '{"address":"t9"}\n' > "$D/run.json"
-  printf '{"terminals":[]}\n' > "$D/ls.json"
-  out=$(hc_shell 'fm_backend_hc_name_slug "t7x9"')
-  assert_equals "$out" task-t7x9 "a title shaped like a terminal id must be prefixed"
-  out=$(hc_shell 'fm_backend_hc_name_slug "T7"')
-  assert_equals "$out" task-t7 "a one-letter id-shaped title must be prefixed"
-  out=$(hc_shell 'fm_backend_hc_name_slug "_private"')
-  assert_equals "$out" private "a leading separator must be trimmed from a name"
-  pass "hc: an id-shaped title is prefixed and a leading separator is trimmed"
-}
-
-test_create_task_avoids_live_name_collisions() {
-  local out run_line
-  command -v python3 >/dev/null || { echo 'skip: python3 unavailable for unix-socket probe'; return 0; }
-  setup_case names
-  printf '{"address":"t9"}\n' > "$D/run.json"
-  printf '{"terminals":[]}\n' > "$D/ls.json"
-  printf '{"terminals":[{"name":"fix-the-widget"}]}\n' > "$D/names.json"
-  printf '%s\n' '{"state":"live","labels":{"herdr.space":"sp-owning"}}' > "$D/t20.json"
-  sock=/tmp/fm-hc-name-$$.sock
-  pid=$(start_live_sock "$sock")
-  wait_sock "$sock" || fail "name socket did not start"
-  out=$(HC_TERMINAL_ID=t20 HC_TERMINAL_SOCKET="$sock" FM_HC_SOCKET="$sock" \
-    hc_shell 'fm_backend_hc_create_task fmtest fm-a1 /proj "Fix the widget"')
-  assert_equals "$out" t9 "a name collision must not prevent the child from starting"
-  run_line=$(grep $'\x1frun\x1f' "$D/log")
-  assert_contains "$run_line" $'--name\x1ffix-the-widget-2' "a live name collision must take a suffix"
-  kill "$pid" 2>/dev/null || true
-  rm -f "$sock"
-  pass "hc: a live name collision gets a deterministic suffix"
-}
-
-test_create_task_retries_when_core_rejects_the_name() {
-  local out runs second
-  command -v python3 >/dev/null || { echo 'skip: python3 unavailable for unix-socket probe'; return 0; }
-  setup_case name-taken
-  printf '{"address":"t9"}\n' > "$D/run.json"
-  printf '{"terminals":[]}\n' > "$D/ls.json"
-  printf '%s\n' '{"state":"live","labels":{"herdr.space":"sp-owning"}}' > "$D/t20.json"
-  printf '%s\n' '{"error":{"kind":"name_taken","message":"taken"}}' > "$D/run-fail"
-  sock=/tmp/fm-hc-race-$$.sock
-  pid=$(start_live_sock "$sock")
-  wait_sock "$sock" || fail "race socket did not start"
-  out=$(HC_TERMINAL_ID=t20 HC_TERMINAL_SOCKET="$sock" FM_HC_SOCKET="$sock" \
-    hc_shell 'fm_backend_hc_create_task fmtest fm-a1 /proj "Fix the widget"')
-  assert_equals "$out" t9 "a name_taken race must retry rather than fail the spawn"
-  runs=$(grep -c $'\x1frun\x1f' "$D/log")
-  assert_equals "$runs" 2 "a name_taken race must retry exactly once with a suffix"
-  second=$(grep $'\x1frun\x1f' "$D/log" | tail -1)
-  assert_contains "$second" $'--name\x1ffix-the-widget-2' "the retry must take a suffix"
-  kill "$pid" 2>/dev/null || true
-  rm -f "$sock"
-  pass "hc: a core name_taken race retries with a suffix"
-}
-
-test_create_task_rejects_unverified_parents() {
-  local out tag sock pid other opid json label run_line
-  command -v python3 >/dev/null || { echo 'skip: python3 unavailable for unix-socket probe'; return 0; }
-  setup_case unverified
-  printf '{"address":"t9"}\n' > "$D/run.json"
-  printf '{"terminals":[]}\n' > "$D/ls.json"
-  sock=/tmp/fm-hc-unverified-$$.sock
-  pid=$(start_live_sock "$sock")
-  wait_sock "$sock" || fail "unverified socket did not start"
-  tag=$(hometag_of)
-  for json in \
-    '{"state":"live","labels":{"herdr.space":"sp","firstmate.task":"fm-other"}}' \
-    '{"state":"live","labels":{"herdr.space":"sp","firstmate.home":"other-home"}}' \
-    '{"state":"finished","labels":{"herdr.space":"sp"}}' \
-    '{"state":"live","labels":{}}'; do
-    printf '%s\n' "$json" > "$D/t20.json"
-    : > "$D/log"
-    out=$(HC_TERMINAL_ID=t20 HC_TERMINAL_SOCKET="$sock" FM_HC_SOCKET="$sock" \
-      hc_shell 'fm_backend_hc_create_task fmtest fm-a1 /proj "Fix the widget"')
-    assert_equals "$out" t9 "an unverified parent must not prevent the child from starting"
-    run_line=$(grep $'\x1frun\x1f' "$D/log")
-    assert_contains "$run_line" --no-parent "an unverified parent must fall back to --no-parent"
-    assert_not_contains "$run_line" $'--parent\x1f' "an unverified parent must not be used"
-    assert_not_contains "$run_line" $'--name\x1f' "an unverified parent must not name the child"
-    assert_contains "$run_line" "firstmate.home=$tag" "the child must keep its own home label"
-  done
-  # A live socket that belongs to a different core is not the spawn core.
-  other=/tmp/fm-hc-other-$$.sock
-  opid=$(start_live_sock "$other")
-  wait_sock "$other" || fail "other socket did not start"
-  printf '%s\n' '{"state":"live","labels":{"herdr.space":"sp"}}' > "$D/t20.json"
-  : > "$D/log"
-  out=$(HC_TERMINAL_ID=t20 HC_TERMINAL_SOCKET="$other" FM_HC_SOCKET="$sock" \
-    hc_shell 'fm_backend_hc_create_task fmtest fm-a1 /proj "Fix the widget"')
-  assert_equals "$out" t9 "a parent on another core must not prevent the child from starting"
-  run_line=$(grep $'\x1frun\x1f' "$D/log")
-  assert_contains "$run_line" --no-parent "a parent on another core must fall back to --no-parent"
-  assert_not_contains "$run_line" $'--parent\x1f' "a parent on another core must not be used"
-  kill "$pid" "$opid" 2>/dev/null || true
-  rm -f "$sock" "$other"
-  pass "hc: a worker, foreign home, finished, unprojected, or other-core parent is rejected"
-}
-
-test_create_task_keeps_explicit_space_labels() {
-  local out tag run_line
-  setup_case explicit
-  printf '{"address":"t9"}\n' > "$D/run.json"
-  printf '{"terminals":[]}\n' > "$D/ls.json"
-  out=$(FM_HC_SPACE=shared hc_shell 'fm_backend_hc_create_task fmtest fm-a1 /proj "Fix the widget"')
-  assert_equals "$out" t9 "an explicit space must still start the child"
-  tag=$(hometag_of)
-  run_line=$(grep $'\x1frun\x1f' "$D/log")
-  for want in --no-parent "herdr.space=shared" "herdr.tab=$tag-fm-a1"; do
-    assert_contains "$run_line" "$want" "an explicit space must keep $want"
-  done
-  assert_not_contains "$run_line" $'--parent\x1f' "an explicit space must not adopt a parent"
-  assert_not_contains "$run_line" $'--name\x1f' "an explicit space needs no sub-agent name"
-  pass "hc: an explicit space keeps the legacy projection labels and no parent"
+  pass "hc: create_task starts an independent labeled terminal and refuses a duplicate"
 }
 
 # make_platform_fakebin <dir>: a `uname` that reports FAKE_UNAME (or fails
@@ -370,9 +171,9 @@ expected_run_line() {  # <hometag> [program...]
   local tag=$1 a
   shift
   printf 'HC_SESSION=fmtest HC_SOCKET='
-  for a in run --bg --json --cwd /proj \
+  for a in run --bg --json --no-parent --outlive-parent --no-notify --cwd /proj \
     --label firstmate.task=fm-a1 --label "firstmate.home=$tag" \
-    --no-parent --outlive-parent --no-notify "$@"; do
+    --label "herdr.space=fm-$tag" --label "herdr.tab=$tag-fm-a1" "$@"; do
     printf '\x1f%s' "$a"
   done
   printf '\n'
@@ -655,14 +456,7 @@ test_required_tool_check_uses_the_adapter_resolver() {
 fm_test_run \
   test_hc_is_spawn_capable_and_needs_app_signals \
   test_required_tool_check_uses_the_adapter_resolver \
-  test_create_task_defaults_to_unprojected_independent_terminal \
-  test_create_task_parents_under_verified_app_terminal \
-  test_create_task_names_from_task_id_without_title \
-  test_create_task_avoids_id_shaped_names \
-  test_create_task_avoids_live_name_collisions \
-  test_create_task_retries_when_core_rejects_the_name \
-  test_create_task_rejects_unverified_parents \
-  test_create_task_keeps_explicit_space_labels \
+  test_create_task_is_independent_labeled_and_refuses_duplicates \
   test_create_task_shell_follows_the_host_platform \
   test_create_task_refuses_an_unresolved_git_bash \
   test_control_interrupt_delivers_the_harness_keys \

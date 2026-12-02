@@ -138,25 +138,19 @@ teardown_one() {  # <id>
   WT=
 }
 
-assert_task_is_subagent() {  # <id> <terminal-addr> <parent-addr>
-  local json parent space tab task home name
-  json=$("$ROOT/bin/fm-hc-lab.sh" run "$HC_TEST_SES" get "$2" --json 2>/dev/null) \
+assert_task_labels() {  # <id> <terminal-addr>
+  local labels
+  labels=$("$ROOT/bin/fm-hc-lab.sh" run "$HC_TEST_SES" get "$2" --json \
+    | jq -r '.labels["herdr.space"], .labels["herdr.tab"], .labels["firstmate.task"], .labels["firstmate.home"]' 2>/dev/null) \
     || fail "hc get on the spawned task terminal failed for $1"
-  parent=$(printf '%s' "$json" | jq -r '.parent // ""')
-  space=$(printf '%s' "$json" | jq -r '.labels["herdr.space"] // ""')
-  tab=$(printf '%s' "$json" | jq -r '.labels["herdr.tab"] // ""')
-  task=$(printf '%s' "$json" | jq -r '.labels["firstmate.task"] // ""')
-  home=$(printf '%s' "$json" | jq -r '.labels["firstmate.home"] // ""')
-  name=$(printf '%s' "$json" | jq -r '.name // ""')
-  [ "$parent" = "$3" ] || fail "$1's core parent must be $3, got: $parent"
-  [ -z "$space" ] || fail "$1 must not project herdr.space, got: $space"
-  [ -z "$tab" ] || fail "$1 must not project herdr.tab, got: $tab"
-  [ "$task" = "fm-$1" ] || fail "$1's firstmate.task must be fm-$1, got: $task"
-  [ "$home" = "$HOMETAG" ] || fail "$1's firstmate.home must be $HOMETAG, got: $home"
-  printf '%s' "$name" | grep -Eq '^[a-z0-9][a-z0-9_-]{0,31}$' \
-    || fail "$1's core name must be a valid 1-32 character slug, got: $name"
-  printf '%s' "$name" | grep -Eq '^t[0-9]' \
-    && fail "$1's core name must not look like a terminal id, got: $name"
+  [ "$(printf '%s\n' "$labels" | sed -n 1p)" = "fm-$HOMETAG" ] \
+    || fail "$1's herdr.space must be fm-$HOMETAG, got: $labels"
+  [ "$(printf '%s\n' "$labels" | sed -n 2p)" = "$HOMETAG-fm-$1" ] \
+    || fail "$1's herdr.tab must be $HOMETAG-fm-$1, got: $labels"
+  [ "$(printf '%s\n' "$labels" | sed -n 3p)" = "fm-$1" ] \
+    || fail "$1's firstmate.task must be fm-$1, got: $labels"
+  [ "$(printf '%s\n' "$labels" | sed -n 4p)" = "$HOMETAG" ] \
+    || fail "$1's firstmate.home must be $HOMETAG, got: $labels"
 }
 
 # --- Case A: app-terminal ---------------------------------------------------
@@ -182,9 +176,9 @@ grep -q '^backend_detect=app-terminal$' "$META" \
 grep -q "^hc_session=$HC_TEST_SES\$" "$META" || fail "meta must record hc_session"$'\n'"$(cat "$META")"
 WORKER_TERM=$(grep '^hc_terminal=' "$META" | cut -d= -f2-)
 [ -n "$WORKER_TERM" ] || fail "meta must record hc_terminal"
-assert_task_is_subagent "$ID" "$WORKER_TERM" "$APP_TERM"
+assert_task_labels "$ID" "$WORKER_TERM"
 teardown_one "$ID"
-pass "app-terminal: spawn env claiming a herdr.space-labeled terminal auto-selects hc, notices, records backend_detect=app-terminal, and makes the worker a labeled sub-agent"
+pass "app-terminal: spawn env claiming a herdr.space-labeled terminal auto-selects hc, notices, records backend_detect=app-terminal, and labels the worker"
 
 # --- Case B: a live app window never selects hc for a marker-less process --
 # The dropped app-window signal: a live herdr-app.sock under the resolved
@@ -243,8 +237,6 @@ fi
 if grep -q 'NOTICE: auto-detected' "$TMP_ROOT/c.err"; then
   fail "an explicit selection must not print the auto-detect notice"$'\n'"$(cat "$TMP_ROOT/c.err")"
 fi
-WORKER_TERM=$(sed -n 's/^hc_terminal=//p' "$META" | head -1)
-assert_task_is_subagent "$ID" "$WORKER_TERM" "$APP_TERM2"
 teardown_one "$ID"
 rm -f "$CONFIG/backend"
 pass "explicit: config/backend=hc wins over the app signals and records no detection provenance"

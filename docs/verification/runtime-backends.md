@@ -3946,26 +3946,6 @@ Real Herdr.app exercise on 2026-11-02: the official herdr-app 0.1.11 bundle (sha
 
 `bin/fm-supervisor-target-lib.sh` now resolves `$HC_TERMINAL_ID`+`$HC_TERMINAL_SOCKET` to `<session>:<address>`/`hc`; `bin/fm-supervise-daemon.sh` still supports only `tmux herdr rex t3code` and refuses the resolved backend loudly.
 
-### Sub-agent task rows
-
-Measured on 2026-12-02 with hc 0.1.23 and the installed Herdr.app 0.1.18 bundle on macOS, inside `bin/fm-hc-lab.sh` sessions and a separately launched isolated app window; no live app window, live layout, or live worker was touched.
-This replaces the earlier space/tab-per-task projection as the default; the 2026-11-02 live exercise above records that older behavior.
-
-| Probe | Result |
-| --- | --- |
-| `hc run --bg --parent <live> --outlive-parent --no-notify --name task-probe` | The child recorded `parent: <live>` and `name: task-probe`; `labels` stayed null. |
-| Parent program exit after the parent shell was signalled | An `--outlive-parent` child stayed live. |
-| `hc kill <parent>` while an outlive child and a dependent child were live | The outlive child stayed live; the dependent child finished. |
-| `hc run --parent <finished terminal>` | Accepted, but the app tree only lists live parents' children, so the spawned row would be invisible. |
-| Duplicate live name | `name_taken`; the adapter retries with a suffix and, if that also races, starts the worker unnamed rather than failing the spawn. |
-| Installed `mods/agents/main.js` source | `withKids` and `tree` select live terminals by `parent`; the row label is `name || template || program?.name || address`; Priority and Grouped by space both render the same `tree` rows, and grouped mode groups top-level parents by their space. |
-| `tests/fm-backend-hc.test.sh` | The default, parent, collision, retry, rejected-parent, and explicit-space cases passed against the fake CLI. |
-| `tests/fm-backend-hc-appdetect-smoke.test.sh` | A real spawn in the isolated lab produced a worker whose core parent was the app-terminal stand-in, with no `herdr.space`/`herdr.tab` labels and a valid slug name. |
-
-Actual Herdr Desktop rendering was exercised on 2026-12-02 with the installed 0.1.18 bundle and a fresh `HERDR_APP_HOME` bound to a lab Core, beside the untouched live app.
-The isolated window showed one named space with a `pi` parent terminal; a real `bin/fm-spawn.sh` launch then created a child whose core parent was that terminal, whose backlog title became the slug `fix-herdr-desktop-grouping`, and which appeared indented under the parent in both stock Agents modes, with no worker tab.
-The live layout, live sort, and live workers were not read or changed by that run.
-
 ### Not verified
 
 - A spawn with a real harness rather than the stand-in.
