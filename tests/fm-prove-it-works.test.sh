@@ -143,6 +143,15 @@ case "\$cmd" in
       '/repositories/{repo-id}/pullrequests/42/statuses?page=2')
         cat "\$MOCK_STATE/statuses_page_2"
         exit 0 ;;
+      /repositories/acme/widget/pullrequests/42/comments/*)
+        cid=\${path##*/}
+        [ ! -e "\$MOCK_STATE/resolution_read_failure" ] || exit 1
+        res=null
+        if [ -e "\$MOCK_STATE/comment_resolutions" ]; then
+          res=\$(jq -c --arg id "\$cid" '.[\$id] // null' "\$MOCK_STATE/comment_resolutions")
+        fi
+        jq -cn --argjson id "\$cid" --argjson res "\$res" '{id:\$id,resolution:\$res}'
+        exit 0 ;;
     esac
     exit 1 ;;
   pr)
@@ -456,6 +465,25 @@ expect_unready 'unresolved AI bot findings: 101'
 jq '. + [{id:102,parent:{id:101},user:{username:"dev"},content:{raw:"Guarded by upstream validator"}}]' "$BB_MOCK_STATE/comments" > "$TMP/replied-comments"
 cp "$TMP/replied-comments" "$BB_MOCK_STATE/comments"
 piw check-ready piw-1 --worktree "$WT" >/dev/null
+
+# A finding fixed silently is disposed by resolving its own thread, with no public reply.
+printf '[]\n' > "$BB_MOCK_STATE/comments"
+cat > "$BB_MOCK_STATE/comments" <<'EOF'
+[
+  {"id":110,"user":{"uuid":"{67051a32-8804-4488-8504-e048a2adaaa1}"},"content":{"raw":"Null check missing"}},
+  {"id":111,"user":{"uuid":"{67051a32-8804-4488-8504-e048a2adaaa1}"},"content":{"raw":"Unused import"}},
+  {"id":112,"user":{"uuid":"{67051a32-8804-4488-8504-e048a2adaaa1}"},"content":{"raw":"Wrong log level"}}
+]
+EOF
+printf '{"110":{"type":"comment_resolution"}}\n' > "$BB_MOCK_STATE/comment_resolutions"
+expect_unready 'unresolved AI bot findings: 111,112'
+touch "$BB_MOCK_STATE/resolution_read_failure"
+expect_unready 'cannot read AI bot finding 111 resolution'
+rm -f "$BB_MOCK_STATE/resolution_read_failure"
+printf '{"110":{"type":"comment_resolution"},"111":{"type":"comment_resolution"},"112":{"type":"comment_resolution"}}\n' > "$BB_MOCK_STATE/comment_resolutions"
+piw check-ready piw-1 --worktree "$WT" >/dev/null || fail 'a natively resolved bot thread must dispose its finding without a reply'
+rm -f "$BB_MOCK_STATE/comment_resolutions"
+printf '[]\n' > "$BB_MOCK_STATE/comments"
 
 # Direct worker-to-worker delivery + same-message replay after interruption
 # The lab is opt-in because the guard requires a known running fleet session.

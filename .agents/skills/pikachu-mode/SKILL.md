@@ -53,7 +53,7 @@ A changed revision voids the verdict, so a fix earns a fresh acceptance on the n
 
 The developer proves these on the published head before declaring ready, and acceptance rechecks them.
 - the repository's actual `AI Code review` pipeline ran on this head, or the repository has none and the task records that from repository evidence,
-- every `AI Bot` finding on this head is dispositioned, either fixed on this branch with the fixing commit and a recheck, or answered with the reason it does not apply, and the pull request owner answers its thread,
+- every `AI Bot` finding on this head is dispositioned: fixed on this branch with the fixing commit and a recheck, with its thread resolved on the forge rather than answered, or left unfixed with one public reply naming the reason,
 - a visual claim carries a rendered snapshot of the running page, not an HTTP status.
 
 A check that needs a browser runs in a session the task owns and closes only that session and its pages when the check ends, leaving the user's browser, other tasks' live sessions, and every authentication profile untouched.

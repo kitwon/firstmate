@@ -58,6 +58,10 @@ After the deadline the status becomes `externally_blocked`, and the only resolut
 A reconcile-only run never satisfies the exact revision, and `check-ready` rejects it with a reason that names the status and the deadline.
 A signal read failure reports the read failure rather than an external block.
 `ai_review.informational_markers`, `ai_review.resolution_markers`, and `ai_review.reconcile_markers` are the project policy's declaration of its bot's message conventions; without them every bot comment with no human reply blocks readiness.
+An actionable bot finding is fixed silently, with no public reply: commit the fix, record the fixing revision and its proof in that finding's row of the existing result, and let the forge carry the disposition.
+Where the project's policy lets its bot post an exact-revision resolution notice, that notice is the disposition and needs nothing further from the worker.
+Otherwise resolve the finding's thread with `bitbucket-axi api POST /repositories/<workspace>/<repo>/pullrequests/<id>/comments/<comment-id>/resolve`; `check-ready` reads that comment's own resolution record, so a resolved thread clears the finding.
+Post a public reply only for a finding deliberately left unfixed, naming the reason, and leave that thread open so the disposition stays visible.
 
 ## Cleanup and closure
 

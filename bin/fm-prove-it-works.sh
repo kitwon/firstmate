@@ -863,7 +863,6 @@ case "$cmd" in
            ! jq -e 'type == "array" and all(.[];
              type == "object" and (.id | type) == "number"
              and ((.deleted // false) | type) == "boolean"
-             and ((.resolved // false) | type) == "boolean"
              and ((.user // {}) | type) == "object"
              and ((.parent // {}) | type) == "object"
              and ((.content // {}) | type) == "object"
@@ -903,7 +902,6 @@ case "$cmd" in
                      or ($bd != "" and (.user.display_name // "") == $bd))
                 and ($mk == "" or ((.content.raw // "") | contains($mk) | not))
                 and ([($info)[] as $m | select((.content.raw // "") | contains($m))] | length == 0)
-                and ((.resolved // false) | not)
               ) ] as $findings
             | [ $findings[] | select(
                 .id as $fid
@@ -928,7 +926,19 @@ case "$cmd" in
               ) | .id ]
             | map(tostring) | join(",")')
           if [ -n "$unresolved" ]; then
-            reasons+=("unresolved AI bot findings: $unresolved")
+            # The comment list omits thread resolution, so a finding is cleared only by
+            # reading that one comment and seeing Bitbucket's own resolution record.
+            still=()
+            for cid in ${unresolved//,/ }; do
+              if ! cjson=$(bitbucket-axi api "/repositories/$FM_PR_PATH/pullrequests/$FM_PR_NUMBER/comments/$cid" --json 2>/dev/null); then
+                reasons+=("cannot read AI bot finding $cid resolution")
+              elif jq -e '(.resolution | type) == "object" and .resolution.type == "comment_resolution"' <<< "$cjson" >/dev/null 2>&1; then
+                continue
+              else
+                still+=("$cid")
+              fi
+            done
+            [ "${#still[@]}" -eq 0 ] || reasons+=("unresolved AI bot findings: $(IFS=,; printf '%s' "${still[*]}")")
           fi
         fi
       fi
