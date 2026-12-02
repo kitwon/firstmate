@@ -26,13 +26,18 @@
 # and firstmate.home=<hometag> (bin/fm-backend-hometag-lib.sh). Operations that
 # receive an expected label refuse a terminal whose labels do not match, so a
 # recorded address can never steer input into another home's terminal. hc
-# names are not used: they allow only 1-32 of [a-z0-9_-], narrower than task ids.
+# names are presentation only (the app's sub-agent row label), never identity:
+# they allow only 1-32 of [a-z0-9_-], narrower than task ids.
 #
-# Visibility in Herdr.app: the app shows a terminal that carries
-# herdr.space=<id> and herdr.tab=<id> labels, and an unknown id becomes a new
-# space or tab. create_task sets herdr.space=FM_HC_SPACE (default
-# fm-<hometag>) and herdr.tab=<scoped label>, so a home's tasks group in one
-# space with one tab each. Naming the space needs the app window and is not done.
+# Visibility in Herdr.app: by default a task terminal is a native sub-agent
+# of the app-projected Firstmate terminal that spawned it. It carries no
+# herdr.space/herdr.tab projection labels, so the app lists it under that
+# parent without a pane, using the core --name (a task-title slug). A spawn
+# with no verified app-projected parent (a headless core or a plain shell)
+# keeps --no-parent and no projection labels. FM_HC_SPACE is the explicit
+# shared-space override: it keeps the legacy herdr.space/herdr.tab labels and
+# --no-parent, so existing grouped setups are unchanged. Naming a space or tab
+# needs the app window and is not done.
 #
 # Measured limits on hc 0.1.13 and 0.1.14 (docs/hc-backend.md "Limits"):
 #   - `hc send` always presses Enter after pasting. There is no paste without
@@ -192,6 +197,124 @@ fm_backend_hc_scoped_label() {  # <window-label>
   printf '%s-%s' "$(fm_backend_hometag)" "$1"
 }
 
+# fm_backend_hc_core_sock: the socket the adapter reaches for <session>,
+# resolved without contacting hc. Mirrors fm_backend_detect_hc_core_sock,
+# which resolves the spawn-time session from the ambient HC_SESSION.
+fm_backend_hc_core_sock() {  # <session>
+  local session=$1
+  if [ -n "${FM_HC_SOCKET:-}" ]; then
+    printf '%s' "$FM_HC_SOCKET"
+  elif [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+    printf '%s/herdr-core/%s.sock' "$XDG_RUNTIME_DIR" "$session"
+  else
+    printf '%s/herdr-core/%s/%s.sock' "${XDG_STATE_HOME:-$HOME/.local/state}" "$session" "$session"
+  fi
+}
+
+# fm_backend_hc_parent_terminal: the app-projected Firstmate terminal this
+# process runs inside, when it is a verified own-home supervisor on the same
+# core. Prints its address, or nothing for any miss: a task terminal of this
+# home (a sibling worker), another home's terminal, a finished or unprojected
+# terminal, or a socket that is not the spawn core. Never guesses.
+fm_backend_hc_parent_terminal() {  # <session>
+  local session=$1 id=${HC_TERMINAL_ID:-} sock=${HC_TERMINAL_SOCKET:-} core bin json fields
+  local state space task home
+  [ -n "$id" ] && [ -n "$sock" ] || return 0
+  fm_backend_hc_address_valid "$id" || return 0
+  [ -S "$sock" ] || return 0
+  core=$(fm_backend_hc_core_sock "$session") || return 0
+  [ -n "$core" ] && [ "$sock" -ef "$core" ] || return 0
+  bin=$(fm_backend_hc_bin) || return 0
+  json=$(env -u HC_SESSION HC_SOCKET="$sock" "$bin" get "$id" --json 2>/dev/null) || return 0
+  fields=$(printf '%s' "$json" \
+    | jq -r '[.state // "", .labels["herdr.space"] // "", .labels["firstmate.task"] // "", .labels["firstmate.home"] // ""] | @tsv' 2>/dev/null) \
+    || return 0
+  IFS=$'\t' read -r state space task home <<EOF
+$fields
+EOF
+  [ "$state" = live ] || return 0
+  [ -n "$space" ] || return 0
+  [ -z "$task" ] || return 0
+  if [ -n "$home" ] && [ "$home" != "$(fm_backend_hometag)" ]; then
+    return 0
+  fi
+  printf '%s' "$id"
+}
+
+# fm_backend_hc_name_slug: a valid hc terminal name from free text. hc allows
+# 1-32 of a-z 0-9 - _ (its CLI gate is stricter than the schema) and refuses a
+# name shaped like a terminal id. An empty or unusable text falls back.
+fm_backend_hc_name_slug() {  # <text> [fallback]
+  local text=${1:-} fallback=${2-worker} slug
+  slug=$(printf '%s' "$text" | tr '[:upper:]' '[:lower:]' \
+    | sed -e 's/[^a-z0-9_-][^a-z0-9_-]*/-/g' -e 's/^[^a-z0-9]*//' -e 's/[^a-z0-9]*$//')
+  [ -n "$slug" ] || slug=$fallback
+  if [[ $slug =~ ^t[0-9] ]]; then
+    slug="task-$slug"
+  fi
+  if [ "${#slug}" -gt 32 ]; then
+    slug=${slug:0:32}
+    slug=${slug%-}
+    slug=${slug%_}
+  fi
+  printf '%s' "$slug"
+}
+
+# fm_backend_hc_name_with_suffix: <base> plus <suffix>, kept within hc's
+# 32-character limit without cutting the suffix off.
+fm_backend_hc_name_with_suffix() {  # <base> <suffix>
+  local base=$1 suffix=$2 max
+  max=$((32 - ${#suffix}))
+  [ "$max" -ge 1 ] || max=1
+  [ "${#base}" -le "$max" ] || base=${base:0:$max}
+  base=${base%-}
+  base=${base%_}
+  [ -n "$base" ] || base=worker
+  printf '%s%s' "$base" "$suffix"
+}
+
+# fm_backend_hc_task_name: a free hc name for <label>, preferring a readable
+# <task-title> slug and suffixing a collision against live terminals. A title
+# that slugifies to nothing falls back to the task label.
+fm_backend_hc_task_name() {  # <session> <label> <task-title>
+  local session=$1 label=$2 title=${3:-} base names candidate n
+  base=$(fm_backend_hc_name_slug "$title" "")
+  [ -n "$base" ] || base=$(fm_backend_hc_name_slug "$label" worker)
+  names=$(fm_backend_hc_cli "$session" ls --json 2>/dev/null \
+    | jq -r '.terminals[]?.name // empty' 2>/dev/null) || names=
+  candidate=$base
+  n=2
+  while printf '%s\n' "$names" | grep -Fxq -- "$candidate"; do
+    candidate=$(fm_backend_hc_name_with_suffix "$base" "-$n")
+    n=$((n + 1))
+    if [ "$n" -gt 20 ]; then
+      candidate=$(fm_backend_hc_name_with_suffix "$base" \
+        "-$(printf '%s' "$label" | cksum | cut -c1-4)")
+      break
+    fi
+  done
+  printf '%s' "$candidate"
+}
+
+# fm_backend_hc_run_task: one hc run invocation. <space> non-empty means the
+# explicit shared-space override; otherwise <parent> non-empty makes a native
+# sub-agent, and no parent keeps the terminal independent and unprojected.
+fm_backend_hc_run_task() {  # <session> <cwd> <label> <home> <parent> <name> <space> <scoped> [program...]
+  local args=(run --bg --json --cwd "$2" \
+    --label "firstmate.task=$3" --label "firstmate.home=$4")
+  if [ -n "$7" ]; then
+    args+=(--no-parent --outlive-parent --no-notify \
+      --label "herdr.space=$7" --label "herdr.tab=$8")
+  elif [ -n "$5" ]; then
+    args+=(--parent "$5" --outlive-parent --no-notify)
+    [ -z "$6" ] || args+=(--name "$6")
+  else
+    args+=(--no-parent --outlive-parent --no-notify)
+  fi
+  [ "$#" -le 8 ] || args+=("${@:9}")
+  fm_backend_hc_cli "$1" "${args[@]}"
+}
+
 # fm_backend_hc_get: `hc get --json` of the parsed target. Status 3 is hc's
 # structured not_found; any other failure is an unreadable core.
 fm_backend_hc_get() {  # <target>
@@ -283,13 +406,16 @@ fm_backend_hc_windows_host() {
 
 # fm_backend_hc_create_task: start a login shell terminal in <cwd> for
 # <window-label>, refusing a live duplicate in this home. Prints the address.
-# --no-parent and --outlive-parent keep the terminal independent of whichever
-# hc terminal firstmate itself runs in; --no-notify keeps hc from typing notes
-# into any parent. fm-spawn types bash into the terminal, so on a Windows host
-# the program is the host's /usr/bin/bash (Git Bash under Git for Windows) as a
-# login shell; elsewhere hc's default shell runs.
-fm_backend_hc_create_task() {  # <session> <window-label> <cwd>
-  local session=$1 label=$2 cwd=$3 home scoped dup out address bash_path
+# With no FM_HC_SPACE and a verified app-projected Firstmate parent, the new
+# terminal is a native sub-agent named from <task-title>, so Herdr.app lists
+# it under Firstmate. With no such parent it stays independent and unprojected,
+# so a headless core keeps working. A name collision never blocks the launch.
+# --no-notify keeps hc from typing notes into any parent.
+# fm-spawn types bash into the terminal, so on a Windows host the program is
+# the host's /usr/bin/bash (Git Bash under Git for Windows) as a login shell;
+# elsewhere hc's default shell runs.
+fm_backend_hc_create_task() {  # <session> <window-label> <cwd> [task-title]
+  local session=$1 label=$2 cwd=$3 title=${4:-} home scoped dup out address bash_path parent name name_try attempt
   local -a program=()
   if fm_backend_hc_windows_host; then
     bash_path=$(cygpath -w /usr/bin/bash 2>/dev/null) || bash_path=""
@@ -307,12 +433,31 @@ fm_backend_hc_create_task() {  # <session> <window-label> <cwd>
     echo "error: hc terminal for $label already exists in session '$session'" >&2
     return 1
   fi
-  out=$(fm_backend_hc_cli "$session" run --bg --json --no-parent --outlive-parent --no-notify \
-    --cwd "$cwd" \
-    --label "firstmate.task=$label" --label "firstmate.home=$home" \
-    --label "herdr.space=${FM_HC_SPACE:-fm-$home}" --label "herdr.tab=$scoped" \
-    ${program[@]+"${program[@]}"} 2>&1) \
-    || { echo "error: hc run failed for $label: $out" >&2; return 1; }
+  parent=
+  name=
+  if [ -z "${FM_HC_SPACE:-}" ]; then
+    parent=$(fm_backend_hc_parent_terminal "$session")
+    [ -z "$parent" ] || name=$(fm_backend_hc_task_name "$session" "$label" "$title")
+  fi
+  name_try=$name
+  attempt=0
+  while :; do
+    if out=$(fm_backend_hc_run_task "$session" "$cwd" "$label" "$home" "$parent" "$name_try" \
+      "${FM_HC_SPACE:-}" "$scoped" ${program[@]+"${program[@]}"} 2>&1); then
+      break
+    fi
+    if [ -n "$name_try" ] && printf '%s' "$out" | grep -q '"kind":"name_taken"'; then
+      attempt=$((attempt + 1))
+      case "$attempt" in
+        1) name_try=$(fm_backend_hc_name_with_suffix "$name" "-2") ;;
+        2) name_try= ;;
+        *) echo "error: hc run failed for $label: $out" >&2; return 1 ;;
+      esac
+      continue
+    fi
+    echo "error: hc run failed for $label: $out" >&2
+    return 1
+  done
   address=$(printf '%s' "$out" | jq -r '.address // empty' 2>/dev/null)
   fm_backend_hc_address_valid "$address" || { echo "error: hc run did not return a terminal address for $label (got: $out)" >&2; return 1; }
   printf '%s\n' "$address"
