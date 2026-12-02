@@ -856,10 +856,14 @@ The task is complete only when committed on your branch.
    With the default \`after_request\` timing, mark outstanding checklist rows pending, then complete the checklist and resubmit the evidence after the first request is saved.
    With \`pre_request\`, complete the checklist before the first request.
    Preserve \`## Reviewer verdict\` and its history when updating evidence.
-3. Push a clean commit on \`$branch\`, open or update your Bitbucket PR using \`bitbucket-axi\`$pr_base, read the written description back via \`bitbucket-axi pr view <id> --full\`, check required pipelines, and fix or reply on known bot findings.
-4. Request initial review by appending \`done [at=<epoch>]: review requested for PR {url}\` (full \`https://bitbucket.org/<workspace>/<repo>/pull-requests/<id>\` URL) to the status file.
+3. Before the first request and before every resubmission, run a compact pre-submission self-check of the final artifact against \`## Why\` (the task intent), the authoritative reference the task names (including a retained storefront reference page when the task compares against one), and the evidence rows you are about to submit.
+   A row whose input, scope, or environment still matches its earlier independent proof keeps that evidence with a trace to the originating revision and artifact cited in the row; an affected or uncertain row needs fresh evidence for this revision.
+   Never present a reused row as new evidence, and never restate a previous reviewer verdict as your own proof.
+4. Push a clean commit on \`$branch\`, open or update your Bitbucket PR using \`bitbucket-axi\`$pr_base, read the written description back via \`bitbucket-axi pr view <id> --full\`, check required pipelines, and fix or reply on known bot findings.
+5. Request initial review by appending \`done [at=<epoch>]: review requested for PR {url}\` (full \`https://bitbucket.org/<workspace>/<repo>/pull-requests/<id>\` URL) to the status file.
    Wait for confirmation that the initial request was saved before updating its evidence.
-5. Firstmate assigns one independent reviewer (\`knock-off\`). Routine findings from the reviewer arrive directly in your steering inbox; after remediating or replying on bot threads and pushing a clean commit, deliver your resubmission directly to the assigned reviewer's steering inbox via \`bin/fm-prove-it-works.sh request\` and \`deliver --direction to-reviewer\` (and escalate to Firstmate only on a genuine blocker or exhausted round limit).
+   When the project's AI review bot needs a comment to run, post at most one documented request per revision and record it with \`bin/fm-prove-it-works.sh ai-review\` and its \`--requested-with\` flag instead of asking again.
+6. Firstmate assigns one independent reviewer (\`knock-off\`). Routine findings from the reviewer arrive directly in your steering inbox; after remediating or replying on bot threads and pushing a clean commit, deliver your resubmission directly to the assigned reviewer's steering inbox via \`bin/fm-prove-it-works.sh request\` and \`deliver --direction to-reviewer\` (and escalate to Firstmate only on a genuine blocker or exhausted round limit).
 Do NOT run /no-mistakes and do NOT merge the PR. Once Firstmate confirms readiness, an authorized human lands the PR manually on Bitbucket.
 EOF
       ;;

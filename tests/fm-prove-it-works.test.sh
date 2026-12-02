@@ -218,6 +218,10 @@ out_yolo=$(bash "$ROOT/bin/fm-project-mode.sh" widget-yolo 2>/dev/null)
 bash "$ROOT/bin/fm-brief.sh" piw-1 widget --mode prove-it-works --forge bitbucket --branch-prefix feat/ >/dev/null
 grep -q '^Delivery contract: mode=prove-it-works forge=bitbucket$' "$DATA/piw-1/brief.md" || fail "brief missing prove-it-works contract"
 grep -Fq '/go-pikachu "'"$DATA/piw-1/result.md"'"' "$DATA/piw-1/brief.md" || fail "implementer startup must use the task result path"
+grep -Fq 'pre-submission self-check' "$DATA/piw-1/brief.md" || fail "brief must require the pre-submission self-check"
+grep -Fq 'authoritative reference' "$DATA/piw-1/brief.md" || fail "brief must require the authoritative reference comparison"
+grep -Fq 'at most one documented request per revision' "$DATA/piw-1/brief.md" || fail "brief must bound documented AI review requests"
+grep -Fq 'an affected or uncertain row needs fresh evidence' "$DATA/piw-1/brief.md" || fail "brief must reject stale evidence reuse"
 
 # Scout promotion to prove-it-works
 printf 'kind=scout\nproject=%s\nworktree=%s\n' "$PROJ_DIR" "$WT" > "$STATE/scout-piw.meta"
@@ -235,6 +239,7 @@ bash "$ROOT/bin/fm-promote.sh" scout-piw --mode prove-it-works --yolo off --bran
 grep -q '^mode=prove-it-works$' "$STATE/scout-piw.meta" || fail "promoted meta missing mode=prove-it-works"
 grep -q '^Delivery contract: mode=prove-it-works forge=bitbucket$' "$DATA/scout-piw/ship-instructions.md" || fail "promoted instructions missing forge=bitbucket contract"
 grep -Fq '/go-pikachu "'"$DATA/scout-piw/result.md"'"' "$DATA/scout-piw/ship-instructions.md" || fail "promoted startup must use its own result path"
+grep -Fq 'trace to the originating revision' "$DATA/scout-piw/ship-instructions.md" || fail "promoted instructions must require an evidence-reuse trace"
 pass "Scenario 1: registration, brief, and promotion enforce prove-it-works + bitbucket + manual landing"
 
 # --- Scenario 2: Preflight (missing skill, old CLI, invalid policy) ---
@@ -376,13 +381,13 @@ cp "$TMP/before-pass" "$RESULT"
 append_verdict "$RESULT" "$req2" pass -
 piw verdict piw-1 --generation 2 --reviewer-id rev-1 --outcome pass >/dev/null
 
-expect_unready() {  # <expected reason substring>
-  local result
-  if result=$(piw check-ready piw-1 --worktree "$WT"); then
-    fail "unexpected readiness, expected $1"
+expect_unready() {  # <expected reason substring> [task-id]
+  local result task=${2:-piw-1}
+  if result=$(piw check-ready "$task" --worktree "$WT"); then
+    fail "unexpected readiness for $task, expected $1"
   fi
   jq -e --arg reason "$1" '.ready == false and any(.unready_reasons[]; contains($reason))' <<< "$result" >/dev/null || fail "missing reason $1 in $result"
-  piw status piw-1 | jq -e '.ready == false' >/dev/null || fail "read failure left stored readiness true"
+  piw status "$task" | jq -e '.ready == false' >/dev/null || fail "read failure left stored readiness true"
 }
 
 write_pipeline() {  # <name> <latest outcome>
@@ -393,12 +398,12 @@ write_pipeline() {  # <name> <latest outcome>
   ' > "$BB_MOCK_STATE/pipelines"
 }
 
-write_status() {  # <head> <latest state>
-  jq -cn --arg sha "$1" --arg state "$2" '
+write_status() {  # <head> <latest state> [description]
+  jq -cn --arg sha "$1" --arg state "$2" --arg desc "${3:-}" '
     def link: {commit:{href:("https://api.bitbucket.org/2.0/repositories/acme/widget/commit/" + $sha)}};
     {values:[
       {name:"AI Code Review - Review",key:"cr-42-old",state:"SUCCESSFUL",created_on:"2026-11-01T12:00:00Z",updated_on:"2026-11-01T12:00:01Z",links:link},
-      {name:"AI Code Review - Review",key:"cr-42-new",state:$state,created_on:"2026-11-01T12:01:00.123+00:00",updated_on:"2026-11-01T12:02:00.123+00:00",links:link},
+      {name:"AI Code Review - Review",key:"cr-42-new",state:$state,description:$desc,created_on:"2026-11-01T12:01:00.123+00:00",updated_on:"2026-11-01T12:02:00.123+00:00",links:link},
       {name:"Pipeline - pullrequests: **",key:"prs:**:main",state:"SUCCESSFUL",links:link}
     ]}
   ' > "$BB_MOCK_STATE/statuses"
@@ -416,9 +421,9 @@ expect_unready 'pr watch returned head'
 rm -f "$BB_MOCK_STATE/watch_override"
 
 write_status "$DEST_SHA" SUCCESSFUL
-expect_unready 'is MISSING'
+expect_unready 'has not run on'
 printf '{"values":[]}\n' > "$BB_MOCK_STATE/statuses"
-expect_unready 'is MISSING'
+expect_unready 'has not run on'
 write_status "$SRC_SHA" FAILED
 expect_unready 'is FAILED'
 # A newer update of the same status key is on page two.
@@ -527,6 +532,98 @@ touch "$BB_MOCK_STATE/short_commits"
 piw check-ready piw-1 >/dev/null
 rm -f "$BB_MOCK_STATE/short_commits"
 pass "Scenarios 3–6: exact generation, review history, latest pipeline and AI status, bot threads, and final recheck"
+
+# --- Scenario 9: AI review evidence, one durable request per revision, and the reuse boundary ---
+jq '.ai_review.informational_markers = ["Starting a code review", "## Walkthrough", "## Review Update"]
+  | .ai_review.resolution_markers = ["Resolved as of commit"]
+  | .ai_review.reconcile_markers = ["Reconcile only:", "· 0m"]' "$TMP/widget-policy.json" > "$CONFIG/prove-it-works/widget-ai.json"
+mkdir -p "$DATA/piw-ai" "$DATA/piw-ai-wait"
+cp "$TMP/initial-result" "$DATA/piw-ai/result.md"
+cp "$TMP/initial-result" "$DATA/piw-ai-wait/result.md"
+piw init piw-ai --project widget-ai --project-dir "$PROJ_DIR" >/dev/null
+ai_req=$(piw request piw-ai --pr-url "$PR_URL" --worktree "$WT")
+piw assign-reviewer piw-ai --reviewer-id rev-1 >/dev/null
+append_verdict "$DATA/piw-ai/result.md" "$ai_req" pass -
+piw verdict piw-ai --generation 1 --reviewer-id rev-1 --outcome pass >/dev/null
+printf '[]\n' > "$BB_MOCK_STATE/comments"
+write_status "$SRC_SHA" SUCCESSFUL
+piw check-ready piw-ai --worktree "$WT" >/dev/null || fail "a real AI review status must satisfy readiness"
+write_status "$SRC_SHA" SUCCESSFUL 'Code review completed · 0m'
+expect_unready 'is reconcile-only' piw-ai
+write_status "$SRC_SHA" SUCCESSFUL 'Code review completed · 3 findings · 21m'
+piw check-ready piw-ai --worktree "$WT" >/dev/null || fail "a real AI review status must satisfy readiness"
+
+# The project policy declares which bot events are informational, so only real findings block.
+cat > "$BB_MOCK_STATE/comments" <<'EOF'
+[
+  {"id":201,"user":{"uuid":"{67051a32-8804-4488-8504-e048a2adaaa1}"},"content":{"raw":"🔍 Starting a code review of this PR (job 553)"},"resolved":false},
+  {"id":202,"user":{"uuid":"{67051a32-8804-4488-8504-e048a2adaaa1}"},"content":{"raw":"## Walkthrough\n\nLayout rebuilt."},"resolved":false},
+  {"id":203,"user":{"uuid":"{67051a32-8804-4488-8504-e048a2adaaa1}"},"content":{"raw":"## Review Update\n\nReconcile only: last review finished 4 min ago"},"resolved":false}
+]
+EOF
+piw check-ready piw-ai --worktree "$WT" >/dev/null || fail "informational bot events must not block readiness"
+jq '. + [{"id":204,"user":{"uuid":"{67051a32-8804-4488-8504-e048a2adaaa1}"},"content":{"raw":"🟡 **Should fix**: guard the null"},"resolved":false}]' "$BB_MOCK_STATE/comments" > "$TMP/ai-comments"
+cp "$TMP/ai-comments" "$BB_MOCK_STATE/comments"
+expect_unready 'unresolved AI bot findings: 204' piw-ai
+jq --arg sha "$(printf '%s' "$SRC_SHA" | cut -c1-12)" '. + [{"id":205,"parent":{"id":204},"user":{"uuid":"{67051a32-8804-4488-8504-e048a2adaaa1}"},"content":{"raw":("Resolved as of commit " + $sha)}}]' "$BB_MOCK_STATE/comments" > "$TMP/ai-comments"
+cp "$TMP/ai-comments" "$BB_MOCK_STATE/comments"
+piw check-ready piw-ai --worktree "$WT" >/dev/null || fail "a resolution notice naming the frozen head must dispose its finding"
+jq '. + [{"id":206,"user":{"uuid":"{67051a32-8804-4488-8504-e048a2adaaa1}"},"content":{"raw":"🟡 **Should fix**: another guard"},"resolved":false}, {"id":207,"parent":{"id":206},"user":{"uuid":"{67051a32-8804-4488-8504-e048a2adaaa1}"},"content":{"raw":"Resolved as of commit deadbeefcafe"}}]' "$BB_MOCK_STATE/comments" > "$TMP/ai-comments"
+cp "$TMP/ai-comments" "$BB_MOCK_STATE/comments"
+expect_unready 'unresolved AI bot findings: 206' piw-ai
+printf '[]\n' > "$BB_MOCK_STATE/comments"
+
+# One documented request per revision, kept durably with a bounded wait and no worker polling.
+piw init piw-ai-wait --project widget-ai --project-dir "$PROJ_DIR" >/dev/null
+wait_req=$(piw request piw-ai-wait --pr-url "$PR_URL" --worktree "$WT")
+piw assign-reviewer piw-ai-wait --reviewer-id rev-1 >/dev/null
+append_verdict "$DATA/piw-ai-wait/result.md" "$wait_req" pass -
+piw verdict piw-ai-wait --generation 1 --reviewer-id rev-1 --outcome pass >/dev/null
+printf '{"values":[]}\n' > "$BB_MOCK_STATE/statuses"
+no_status=$(piw ai-review piw-ai-wait || true)
+jq -e '.status == "not_requested" and (.satisfied | not)' <<< "$no_status" >/dev/null || fail "a missing AI status must report not_requested: $no_status"
+! piw check-ready piw-ai-wait --worktree "$WT" >/dev/null 2>&1 || fail "readiness must not pass without review evidence"
+asked=$(piw ai-review piw-ai-wait --requested-with comment-777 || true)
+jq -e '.status == "waiting" and .deadline != null' <<< "$asked" >/dev/null || fail "one documented request must start a bounded wait: $asked"
+wait_deadline=$(jq -r '.deadline' <<< "$asked")
+again=$(piw ai-review piw-ai-wait || true)
+jq -e --arg d "$wait_deadline" '.status == "waiting" and .deadline == $d' <<< "$again" >/dev/null || fail "rechecking must not duplicate or restart the wait: $again"
+piw status piw-ai-wait | jq -e --arg sha "$SRC_SHA" '.ai_reviews[$sha] | .deadline_epoch != null and .request_evidence == "comment-777"' >/dev/null || fail "the request and its deadline must survive the process"
+! piw ai-review piw-ai-wait --requested-with comment-888 >/dev/null 2>&1 || fail "a second documented request for one revision must be refused"
+# Age the durable request rather than sleeping out the wait.
+jq --arg sha "$SRC_SHA" '.ai_reviews[$sha].requested_at = "2026-11-01T00:00:00Z"' "$STATE/piw-ai-wait.piw-review.json" > "$TMP/aged-wait"
+mv "$TMP/aged-wait" "$STATE/piw-ai-wait.piw-review.json"
+stuck=$(piw ai-review piw-ai-wait || true)
+jq -e '.status == "externally_blocked" and (.reason | contains("externally blocked since"))' <<< "$stuck" >/dev/null || fail "an expired wait must report externally blocked: $stuck"
+expect_unready 'externally blocked since' piw-ai-wait
+write_status "$SRC_SHA" SUCCESSFUL 'Code review completed · 0 findings · 2m'
+obs=$(piw ai-review piw-ai-wait)
+jq -e '.status == "observed" and .satisfied' <<< "$obs" >/dev/null || fail "an exact-revision review must satisfy the gate: $obs"
+piw status piw-ai-wait | jq -e --arg sha "$SRC_SHA" '.ai_reviews[$sha].status == "observed"' >/dev/null || fail "observed review evidence must persist"
+
+# A reconcile-only success is never an exact-revision review, and a substitute needs recorded authority.
+printf '{"values":[]}\n' > "$BB_MOCK_STATE/statuses"
+printf 'Independent reviewer trace for the frozen artifact\n' > "$TMP/ai-evidence.md"
+! piw ai-review-substitute piw-ai --generation 1 --reviewer-id other --authority 'captain-approved' --range "$DEST_SHA..$SRC_SHA" --evidence "$TMP/ai-evidence.md" --worktree "$WT" >/dev/null 2>&1 || fail "an unassigned reviewer cannot substitute"
+! piw ai-review-substitute piw-ai --generation 1 --reviewer-id rev-1 --authority 'captain-approved' --range "$DEST_SHA..$SRC_SHA" --evidence "$TMP/absent-evidence.md" --worktree "$WT" >/dev/null 2>&1 || fail "a substitution needs recorded evidence"
+! piw ai-review-substitute piw-ai --generation 1 --reviewer-id rev-1 --authority 'captain-approved' --range "$DEST_SHA..$DEST_SHA" --evidence "$TMP/ai-evidence.md" --worktree "$WT" >/dev/null 2>&1 || fail "a substitution must name the exact reviewed revision"
+sub=$(piw ai-review-substitute piw-ai --generation 1 --reviewer-id rev-1 --authority 'captain-approved' --range "$DEST_SHA..$SRC_SHA" --evidence "$TMP/ai-evidence.md" --worktree "$WT")
+jq -e '.status == "substituted" and .satisfied' <<< "$sub" >/dev/null || fail "a recorded substitution must satisfy the review gate: $sub"
+piw check-ready piw-ai --worktree "$WT" >/dev/null || fail "readiness must accept a recorded substitution"
+piw status piw-ai | jq -e --arg sha "$SRC_SHA" '.ai_reviews[$sha].substitution.evidence_sha256 != null' >/dev/null || fail "a substitution must keep an immutable evidence trace"
+
+# Readiness reasons follow the current generation instead of the one that produced them.
+awk '{ sub(/artifact pending/, "artifact captured at evidence/ai-2.png"); print }' "$DATA/piw-ai/result.md" > "$TMP/ai-result2"
+cp "$TMP/ai-result2" "$DATA/piw-ai/result.md"
+ai_req2=$(piw request piw-ai --pr-url "$PR_URL" --worktree "$WT")
+piw status piw-ai | jq -e '.unready_reasons == ["current generation 2 is pending review"]' >/dev/null || fail "a new generation must refresh the stored readiness reason"
+piw status piw-ai | jq -e --arg sha "$SRC_SHA" '.ai_reviews | has($sha)' >/dev/null || fail "an unchanged revision must keep its one review record"
+append_verdict "$DATA/piw-ai/result.md" "$ai_req2" fail ci_bot_findings
+piw verdict piw-ai --generation 2 --reviewer-id rev-1 --outcome fail --failed-stages ci_bot_findings >/dev/null
+piw status piw-ai | jq -e '.unready_reasons == ["current generation 2 failed review"]' >/dev/null || fail "a failed generation must refresh the stored readiness reason"
+printf '[]\n' > "$BB_MOCK_STATE/comments"
+write_status "$SRC_SHA" SUCCESSFUL
+pass "Scenario 9: exact-revision AI review evidence, durable per-revision wait, and recorded substitution boundaries"
 
 # Existing AI completion variants still use their own signals and require bot dispositions.
 for signal in pipeline_selector comment_marker; do

@@ -109,6 +109,22 @@ fm_piw_policy_read_normalized() {  # <policy-file> [<project-dir>] [<checklist-o
       else
         error("policy.ai_review.mode must be bot or none")
       end
+    | if ((.ai_review.informational_markers // []) | type) != "array"
+        or any((.ai_review.informational_markers // [])[]; (type != "string") or (length == 0)) then
+        error("policy.ai_review.informational_markers must be an array of non-empty strings")
+      else . end
+    | if ((.ai_review.resolution_markers // []) | type) != "array"
+        or any((.ai_review.resolution_markers // [])[]; (type != "string") or (length == 0)) then
+        error("policy.ai_review.resolution_markers must be an array of non-empty strings")
+      else . end
+    | if ((.ai_review.reconcile_markers // []) | type) != "array"
+        or any((.ai_review.reconcile_markers // [])[]; (type != "string") or (length == 0)) then
+        error("policy.ai_review.reconcile_markers must be an array of non-empty strings")
+      else . end
+    | (.ai_review.wait_seconds // 1800) as $wait
+    | if ($wait | type) != "number" or $wait < 1 or $wait > 86400 or ($wait | floor) != $wait then
+        error("policy.ai_review.wait_seconds must be a whole number of seconds between 1 and 86400")
+      else . end
     | (if $cl_override != "" then $cl_override else (.checklist_timing // "after_request") end) as $cl
     | if ($cl != "after_request" and $cl != "pre_request") then
         error("checklist_timing must be after_request or pre_request")
@@ -306,7 +322,7 @@ fm_piw_resolve_pipeline_selector() {  # <repo> <pr-num> <full-head> <bare-select
     | unique | select(length == 1) | .[0]' <<< "$pages"
 }
 
-fm_piw_commit_status() {  # <repo> <pr-num> <full-head> <exact-status-name>
+fm_piw_commit_status_json() {  # <repo> <pr-num> <full-head> <exact-status-name>
   local pages
   pages=$(fm_piw_bitbucket_values "/repositories/$1/pullrequests/$2/statuses") || return 1
   jq -ser --arg sha "$3" --arg name "$4" '
@@ -326,11 +342,91 @@ fm_piw_commit_status() {  # <repo> <pr-num> <full-head> <exact-status-name>
                 | map((map(.updated) | max) as $updated | map(select(.updated == $updated)))
                 | add
                 | (map(.created) | max) as $created
-                | map(select(.created == $created) | .state // "UNKNOWN") | unique
-                | if length == 1 then .[0] else "CONFLICTING" end
+                | map(select(.created == $created))
+                | if (map(.state // "UNKNOWN") | unique | length) == 1 then
+                    .[0] | {state, description, key, created_on, updated_on}
+                  else "CONFLICTING" end
               end
           end
       end' <<< "$pages"
+}
+
+fm_piw_commit_status() {  # <repo> <pr-num> <full-head> <exact-status-name>
+  local status
+  status=$(fm_piw_commit_status_json "$@") || return 1
+  case "$status" in
+    '{'*) jq -er '.state' <<< "$status" ;;
+    *) printf '%s\n' "$status" ;;
+  esac
+}
+
+fm_piw_iso_epoch() {  # <bitbucket-iso-timestamp>
+  jq -nr --arg t "$1" '
+    $t | sub("[.][0-9]+"; "") | sub("[+]00:00$"; "Z")
+    | try fromdateiso8601 catch empty'
+}
+
+# Assess documented AI review evidence for one frozen revision against the policy.
+# Prints one JSON object and never fails on a read error: the verdict reports it instead.
+# status: not_requested | waiting | externally_blocked | observed | substituted
+fm_piw_ai_review_refresh() {  # <policy-json> <ai-review-record-or-null> <repo> <pr-num> <full-head>
+  local policy=$1 record=$2 repo=$3 pr=$4 head=$5 name wait status_json fetched=false
+  name=$(jq -r '.ai_review.completion_signal.name // ""' <<< "$policy") || return 1
+  wait=$(jq -r '.ai_review.wait_seconds // 1800' <<< "$policy") || return 1
+  status_json=$(fm_piw_commit_status_json "$repo" "$pr" "$head" "$name") && fetched=true
+  jq -nc --argjson policy "$policy" --argjson record "${record:-null}" \
+    --arg raw "${status_json:-}" --argjson fetched "$fetched" \
+    --argjson now "$(date +%s)" --arg name "$name" --argjson wait "$wait" --arg head "$head" '
+    def iso_epoch: sub("[.][0-9]+"; "") | sub("[+]00:00$"; "Z") | try fromdateiso8601 catch null;
+    def epoch_iso: strftime("%Y-%m-%dT%H:%M:%SZ");
+    def hit($markers; $text): any($markers[]; . as $m | ($text // "") | contains($m));
+    def reviewed($name; $description):
+      "AI review status \($name | tojson) on \($head) recorded a real review"
+      + (if ($description // "") == "" then "" else " (\($description))" end);
+    ($record // {}) as $r
+    | (if $fetched then ($raw | if startswith("{") or startswith("[") then fromjson else . end) else "UNREADABLE" end) as $status
+    | (($status | type) == "object") as $is_obj
+    | ($policy.ai_review.reconcile_markers // []) as $reconcile
+    | (if ($r.substitution // null) != null then "substituted"
+       elif ($is_obj and $status.state == "SUCCESSFUL" and (hit($reconcile; $status.description) | not)) then "observed"
+       else null end) as $kind
+    | (if ($r.requested_at // null) != null then $r.requested_at
+       elif ($is_obj and (($status.created_on // "") | type) == "string" and $status.created_on != "") then $status.created_on
+       else null end) as $requested_at
+    | (if $requested_at == null then null else (($requested_at | iso_epoch) as $at | if $at == null then null else $at + $wait end) end) as $deadline
+    | (if $kind == "substituted" then
+         "AI review substituted for \($head) by \($r.substitution.reviewer_id) over \($r.substitution.range) under \($r.substitution.authority)"
+       elif $kind == "observed" then reviewed($name; $status.description)
+       elif $status == "UNREADABLE" then "cannot read AI review status \($name | tojson) for \($head)"
+       elif ($is_obj | not) then
+         (if $status == "MISSING" then "AI review status \($name | tojson) has not run on \($head)"
+          else "AI review status \($name | tojson) on \($head) is \($status)" end)
+       elif $status.state == "SUCCESSFUL" then
+         "AI review status \($name | tojson) on \($head) is reconcile-only (\(if ($status.description // "") == "" then "no description" else $status.description end)); this revision has no real review"
+       else "AI review status \($name | tojson) on \($head) is \($status.state)" end) as $evidence
+    | (if $kind == null and $status == "UNREADABLE" then $evidence
+       elif $kind == null and $deadline == null then "\($evidence); no review request recorded for this revision"
+       elif $kind == null and $now >= $deadline then "\($evidence); externally blocked since \($deadline | epoch_iso) after \($wait)s"
+       elif $kind == null then "\($evidence); waiting until \($deadline | epoch_iso)"
+       else $evidence end) as $reason
+    | (if $kind != null then $kind
+       elif $status == "UNREADABLE" then "waiting"
+       elif $deadline == null then "not_requested"
+       elif $now >= $deadline then "externally_blocked"
+       else "waiting" end) as $state
+    | ($r + {source_commit: $head, wait_seconds: $wait, deadline_epoch: $deadline, updated_at: ($now | epoch_iso)}
+        + (if $requested_at != null then {requested_at: $requested_at} else {} end)) as $base
+    | (if $kind == "observed" then
+         $base + {status: "observed", reason: $reason, observed_at: ($status.created_on // ($now | epoch_iso)),
+                  observation: {name: $name, state: $status.state, key: $status.key,
+                                description: $status.description, created_on: $status.created_on,
+                                updated_on: $status.updated_on}}
+       elif $kind != null then $base + {status: $kind, reason: $reason}
+       else $base + {status: $state, reason: $reason} end) as $next
+    | {status: $next.status, satisfied: ($next.status == "observed" or $next.status == "substituted"),
+       reason: ($next.reason // ""),
+       deadline: (if $next.deadline_epoch == null then null else ($next.deadline_epoch | epoch_iso) end),
+       record: $next}'
 }
 
 # Verify full preflight for prove-it-works mode. Prints normalized policy JSON on success.

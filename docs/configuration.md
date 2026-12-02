@@ -3943,8 +3943,17 @@ When `ai_review.mode` is `bot`, `ai_review.bot_identity` must specify at least o
 Set `ai_review.completion_signal` to `pipeline_selector` with `selector`, `comment_marker` with `marker`, or `commit_status` with the exact status `name`.
 Use `commit_status` for an AI review published separately from the native pipeline.
 It requires the latest trusted status for the PR source commit to be successful, along with the required native pipelines and bot finding dispositions.
+That evidence is bound to the exact PR source commit, and a reconcile-only description never satisfies a revision.
+`ai_review.reconcile_markers` lists the status descriptions that mark a reconcile-only run.
+`ai_review.wait_seconds` (whole seconds, default `1800`) bounds the wait for a documented review request before the revision reports as externally blocked.
+`ai_review.informational_markers` and `ai_review.resolution_markers` declare the bot's non-finding events, such as start notices, walkthroughs, and resolution replies.
+A resolution reply disposes a finding only when it names the frozen source commit.
+Without those markers, every bot comment with no human reply blocks readiness.
 When `ai_review.mode` is `none`, `ai_review.no_review_evidence` must name the repository evidence supporting the absence of an AI review pipeline.
 Optional `checklist_timing` defaults to `after_request` and accepts `pre_request` per task.
 Optional `limits.max_task_rounds` and `limits.max_stage_rounds` each default to `10`.
 Optional `timeouts.pipeline_register_seconds` and `timeouts.bot_publish_seconds` default to `60` and `120`.
 [`bin/fm-prove-it-works.sh`](../bin/fm-prove-it-works.sh) owns policy validation, preflight, candidate snapshots, generation binding, and live readiness checks.
+Its `ai-review` command records one documented review request per source revision and the durable outcome of the current signal, and `ai-review-substitute` records an independent reviewer substitute under recorded authority and evidence.
+That evidence lives under `ai_reviews` in the review state, keyed by source commit, so re-pinning an unchanged commit reuses one review and each generation snapshot stays immutable.
+[`bin/fm-prove-it-works-lib.sh`](../bin/fm-prove-it-works-lib.sh) owns the assessment both commands share.

@@ -31,6 +31,10 @@ After initial assignment, routine findings (`deliver --direction to-implementer`
 If a review record is saved before delivery completes, run `bin/fm-prove-it-works.sh reconcile <task-id>` to retry the exact same saved message.
 If the original reviewer cannot resume after a restart, restore the independent reviewer role from the durable artifacts and rebind it with `assign-reviewer`.
 The reviewer uses `knock-off` to check the submitted snapshot and actual artifacts against the intent and feature, and requires completed acceptance evidence before passing.
+Before the first request and before every resubmission, the implementer runs the brief's pre-submission self-check: it compares the final artifact with the task intent, the authoritative reference the task names, and the acceptance rows it is about to submit.
+The reviewer verifies that self-check rather than repeating it, so a row that already has independent evidence for the same input, scope, and environment keeps that evidence with a trace to the revision and artifact that proved it.
+An affected or uncertain row needs fresh independent evidence for the current revision, and a reused row never counts as new evidence for a changed input, scope, or environment.
+Reuse never creates a second evidence store: the trace lives in the row, and the original proof stays immutable in its generation snapshot.
 The reviewer appends findings and the verdict under `## Reviewer verdict` in the shared artifact, preserving the implementation evidence and earlier verdicts.
 Review implementation files and Bitbucket read-only.
 
@@ -42,6 +46,18 @@ When a `fail` verdict arrives, the reviewer sends one consolidated set of action
 When a `pass` verdict arrives, run `bin/fm-prove-it-works.sh check-ready <task-id> --worktree <worktree>` to run native `bitbucket-axi pr watch` for supported selectors (rechecking the returned head and selector against the frozen candidate), resolve the current AI review signal and all bot threads, and recheck that the candidate still matches.
 Only when `check-ready` returns `ready: true` may Firstmate arm `bin/fm-pr-check.sh <task-id> <pr-url>`, park or retain the reviewer through landing, and report the PR ready to the captain for manual Bitbucket landing.
 Any source push, destination advance, description edit, evidence change, or superseding required build invalidates readiness and requires a fresh check.
+
+## AI review evidence
+
+A policy with a `commit_status` AI review signal records review evidence per frozen revision in the review state rather than per generation, because re-pinning the same source commit reuses one review.
+Run `bin/fm-prove-it-works.sh ai-review <task-id>` to read the current signal and record the durable assessment; it reports `not_requested`, `waiting`, `externally_blocked`, `observed`, or `substituted`, and exits non-zero until the revision has real review evidence.
+It never posts, approves, or merges anything on the forge.
+Post at most one documented review request per revision, and record it with `ai-review --requested-with <comment-or-request-id>`; the command refuses a second, different request for the same revision instead of asking the bot again.
+`waiting` is bounded by `ai_review.wait_seconds` (default 30 minutes) and needs no worker sleep loop: the declared wait, the ordinary supervision recheck, or the next review report resumes the assessment.
+After the deadline the status becomes `externally_blocked`, and the only resolutions are a real review that names the exact revision (`observed`) or an independent reviewer substitute recorded with `ai-review-substitute <task-id> --generation <N> --reviewer-id <reviewer-task-id> --authority <who allowed it> --range <base>..<head> --evidence <absolute path> --worktree <dir>` under existing authority with verifiable evidence.
+A reconcile-only run never satisfies the exact revision, and `check-ready` rejects it with a reason that names the status and the deadline.
+A signal read failure reports the read failure rather than an external block.
+`ai_review.informational_markers`, `ai_review.resolution_markers`, and `ai_review.reconcile_markers` are the project policy's declaration of its bot's message conventions; without them every bot comment with no human reply blocks readiness.
 
 ## Cleanup and closure
 

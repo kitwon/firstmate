@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Single owner of prove-it-works preflight, review-request binding,
-# independent verdict recording, round accounting, and readiness verification.
+# independent verdict recording, AI review evidence, round accounting, and readiness
+# verification.
 #
 # Usage:
 #   fm-prove-it-works.sh preflight <project> --project-dir <dir> [--role <implementer|reviewer>] [--checklist-timing <after_request|pre_request>]
@@ -10,6 +11,8 @@
 #   fm-prove-it-works.sh deliver <task-id> --direction <to-reviewer|to-implementer> --generation <N> [--message <text> | --message-file <path>]
 #   fm-prove-it-works.sh reconcile <task-id>
 #   fm-prove-it-works.sh verdict <task-id> --generation <N> --reviewer-id <reviewer-id> --outcome <pass|fail|blocked|inconclusive> [--failed-stages <s1,s2,...>]
+#   fm-prove-it-works.sh ai-review <task-id> [--generation <N>] [--requested-with <evidence>]
+#   fm-prove-it-works.sh ai-review-substitute <task-id> --generation <N> --reviewer-id <reviewer-id> --authority <text> --range <base>..<head> --evidence <path> --worktree <dir>
 #   fm-prove-it-works.sh watch-pipelines <task-id> [--generation <N>] [--worktree <dir>]
 #   fm-prove-it-works.sh check-ready <task-id> [--worktree <dir>]
 #   fm-prove-it-works.sh status <task-id>
@@ -278,6 +281,7 @@ case "$cmd" in
           pr_body: 0
         },
         generations: {},
+        ai_reviews: {},
         verdict_history: [],
         historical_verdicts: [],
         updated_at: $now
@@ -416,6 +420,7 @@ case "$cmd" in
       .current_generation = $gn
       | .approved_generation = null
       | .ready = false
+      | .unready_reasons = ["current generation \($gn) is pending review"]
       | .updated_at = $now
       | .generations[$g] = {
           generation: $gn,
@@ -786,6 +791,9 @@ case "$cmd" in
           .generations[$g].status = $out
           | .generations[$g].verdict = $verdict
           | .ready = false
+          | .unready_reasons = (if $out == "pass" then ["current generation \($gn) awaits the readiness check"]
+            elif $out == "fail" then ["current generation \($gn) failed review"]
+            else ["current generation \($gn) has no passing verdict"] end)
           | if $out == "pass" then .approved_generation = $gn
             elif $out == "fail" then
               .approved_generation = null
@@ -827,6 +835,8 @@ case "$cmd" in
     cur_gen=$(printf '%s' "$state_json" | jq -r '.current_generation')
     app_gen=$(printf '%s' "$state_json" | jq -r '.approved_generation // ""')
     reasons=()
+    frozen_src=
+    ai_record_json=null
     if [ "$cur_gen" -lt 1 ] || [ "$app_gen" != "$cur_gen" ]; then
       reasons+=("current generation $cur_gen has no passing verdict")
     else
@@ -864,6 +874,10 @@ case "$cmd" in
           bot_user=$(printf '%s' "$state_json" | jq -r '.policy.ai_review.bot_identity.username // ""')
           bot_disp=$(printf '%s' "$state_json" | jq -r '.policy.ai_review.bot_identity.display_name // ""')
           sig_marker=$(printf '%s' "$state_json" | jq -r '.policy.ai_review.completion_signal.marker // ""')
+          # Policy-owned message conventions: informational events never become findings,
+          # and a bot resolution notice is a disposition only when it names this exact revision.
+          info_markers=$(printf '%s' "$state_json" | jq -c '[(.policy.ai_review.informational_markers // [])[], (.policy.ai_review.resolution_markers // [])[]]')
+          reso_markers=$(printf '%s' "$state_json" | jq -c '.policy.ai_review.resolution_markers // []')
           if [ "$sig_type" = comment_marker ]; then
             has_marker=$(printf '%s' "$comments_json" | jq -r \
               --arg bu "$bot_uuid" --arg bn "$bot_user" --arg bd "$bot_disp" --arg mk "$sig_marker" '
@@ -878,7 +892,9 @@ case "$cmd" in
             [ "$has_marker" = true ] || reasons+=("AI review completion marker '$sig_marker' not confirmed")
           fi
           unresolved=$(printf '%s' "$comments_json" | jq -r \
-            --arg bu "$bot_uuid" --arg bn "$bot_user" --arg bd "$bot_disp" --arg mk "$sig_marker" '
+            --arg bu "$bot_uuid" --arg bn "$bot_user" --arg bd "$bot_disp" --arg mk "$sig_marker" \
+            --argjson info "$info_markers" --argjson reso "$reso_markers" \
+            --arg head "$frozen_src" '
             . as $all
             | [ $all[] | select(
                 ((.deleted // false) | not)
@@ -886,6 +902,7 @@ case "$cmd" in
                      or ($bn != "" and (.user.username // .user.nickname // "") == $bn)
                      or ($bd != "" and (.user.display_name // "") == $bd))
                 and ($mk == "" or ((.content.raw // "") | contains($mk) | not))
+                and ([($info)[] as $m | select((.content.raw // "") | contains($m))] | length == 0)
                 and ((.resolved // false) | not)
               ) ] as $findings
             | [ $findings[] | select(
@@ -894,10 +911,19 @@ case "$cmd" in
                     ((.deleted // false) | not)
                     and (.parent.id // null) == $fid
                     and ((.user.uuid // .user.username // .user.nickname // .user.display_name // "") != "")
-                    and (($bu == "" or (.user.uuid // "") != $bu)
-                         and ($bn == "" or (.user.username // .user.nickname // "") != $bn)
-                         and ($bd == "" or (.user.display_name // "") != $bd))
                     and (((.content.raw // "") | length) > 0)
+                    and (
+                      (($bu == "" or (.user.uuid // "") != $bu)
+                       and ($bn == "" or (.user.username // .user.nickname // "") != $bn)
+                       and ($bd == "" or (.user.display_name // "") != $bd))
+                      or (
+                        (($bu != "" and (.user.uuid // "") == $bu)
+                         or ($bn != "" and (.user.username // .user.nickname // "") == $bn)
+                         or ($bd != "" and (.user.display_name // "") == $bd))
+                        and ([($reso)[] as $m | select((.content.raw // "") | contains($m))] | length > 0)
+                        and ([ (.content.raw // "") | scan("[0-9a-f]{7,40}") ] | any(.[]; . as $h | $head | startswith($h)))
+                      )
+                    )
                   ) ] | length) == 0
               ) | .id ]
             | map(tostring) | join(",")')
@@ -908,11 +934,13 @@ case "$cmd" in
       fi
 
       if [ "$sig_type" = commit_status ]; then
-        sig_name=$(jq -r '.ai_review.completion_signal.name' <<< "$policy")
-        if ! sig_status=$(fm_piw_commit_status "$FM_PR_PATH" "$FM_PR_NUMBER" "$frozen_src" "$sig_name" 2>/dev/null); then
+        ai_record=$(printf '%s' "$state_json" | jq -c --arg sha "$frozen_src" '.ai_reviews[$sha] // null')
+        if ai_out=$(fm_piw_ai_review_refresh "$policy" "$ai_record" "$FM_PR_PATH" "$FM_PR_NUMBER" "$frozen_src" 2>/dev/null); then
+          ai_record_json=$(jq -c '.record' <<< "$ai_out")
+          [ "$(jq -r '.satisfied' <<< "$ai_out")" = true ] || reasons+=("$(jq -r '.reason' <<< "$ai_out")")
+        else
+          sig_name=$(jq -r '.ai_review.completion_signal.name' <<< "$policy")
           reasons+=("cannot read AI review status '$sig_name' for $pr_url")
-        elif [ "$sig_status" != SUCCESSFUL ]; then
-          reasons+=("AI review status '$sig_name' on $frozen_src is $sig_status")
         fi
       fi
 
@@ -954,19 +982,181 @@ case "$cmd" in
 
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     if [ "${#reasons[@]}" -eq 0 ]; then
-      updated=$(printf '%s' "$state_json" | jq -c --arg now "$now" '
-        .ready = true | .ready_at = $now | .unready_reasons = [] | .updated_at = $now')
+      updated=$(printf '%s' "$state_json" | jq -c --arg now "$now" --arg sha "$frozen_src" --argjson ai "$ai_record_json" '
+        (if $ai == null or $sha == "" then . else .ai_reviews = ((.ai_reviews // {}) + {($sha): $ai}) end)
+        | .ready = true | .ready_at = $now | .unready_reasons = [] | .updated_at = $now')
       piw_write_state "$state_file" "$updated"
       jq -cn --argjson gen "$cur_gen" '{ready: true, generation: $gen, unready_reasons: []}'
       exit 0
     else
       reasons_json=$(printf '%s\n' "${reasons[@]}" | jq -R . | jq -s .)
-      updated=$(printf '%s' "$state_json" | jq -c --arg now "$now" --argjson r "$reasons_json" '
-        .ready = false | .unready_reasons = $r | .updated_at = $now')
+      updated=$(printf '%s' "$state_json" | jq -c --arg now "$now" --argjson r "$reasons_json" --arg sha "$frozen_src" --argjson ai "$ai_record_json" '
+        (if $ai == null or $sha == "" then . else .ai_reviews = ((.ai_reviews // {}) + {($sha): $ai}) end)
+        | .ready = false | .unready_reasons = $r | .updated_at = $now')
       piw_write_state "$state_file" "$updated"
       jq -cn --argjson gen "$cur_gen" --argjson r "$reasons_json" '{ready: false, generation: $gen, unready_reasons: $r}'
       exit 1
     fi
+    ;;
+  ai-review)
+    id=${1:-}
+    [ -n "$id" ] || { usage; exit 1; }
+    fm_pr_task_id_valid "$id" || { echo "error: invalid task id '$id'" >&2; exit 1; }
+    shift
+    gen=
+    requested_with=
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --generation) gen=${2:-}; shift 2 ;;
+        --requested-with) requested_with=${2:-}; shift 2 ;;
+        *) echo "error: unknown flag '$1'" >&2; exit 1 ;;
+      esac
+    done
+    piw_acquire_lock "$id"
+    state_file=$(fm_piw_state_path "$STATE" "$id")
+    [ -f "$state_file" ] || { echo "error: review state not initialized for '$id'" >&2; exit 1; }
+    state_json=$(cat "$state_file")
+    gen=${gen:-$(jq -r '.current_generation' <<< "$state_json")}
+    gen_json=$(jq -c --arg g "$gen" '.generations[$g] // empty' <<< "$state_json")
+    [ -n "$gen_json" ] || { echo "error: generation $gen does not exist for '$id'" >&2; exit 1; }
+    sig_type=$(jq -r '.policy.ai_review.completion_signal.type // "none"' <<< "$state_json")
+    [ "$sig_type" = commit_status ] || {
+      echo "error: ai-review tracks a commit_status AI review signal; this policy uses '$sig_type'" >&2
+      exit 1
+    }
+    pr_url=$(jq -r '.pr_url' <<< "$gen_json")
+    fm_pr_url_parse "$pr_url" || { echo "error: invalid PR URL '$pr_url'" >&2; exit 1; }
+    source_commit=$(jq -r '.source_commit' <<< "$gen_json")
+    policy=$(jq -c '.policy' <<< "$state_json")
+    record=$(jq -c --arg sha "$source_commit" '.ai_reviews[$sha] // null' <<< "$state_json")
+    if [ -n "$requested_with" ]; then
+      req_at=$(jq -r '.requested_at // ""' <<< "$record")
+      req_ev=$(jq -r '.request_evidence // ""' <<< "$record")
+      if [ -n "$req_at" ] && [ "$req_ev" != "$requested_with" ]; then
+        echo "error: $source_commit already has one documented AI review request ($req_ev); do not request again" >&2
+        exit 1
+      fi
+      if [ -z "$req_at" ]; then
+        now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+        record=$(jq -c --arg at "$now" --arg ev "$requested_with" \
+          '(. // {}) + {requested_at: $at, request_evidence: $ev}' <<< "$record")
+      fi
+    fi
+    ai_out=$(fm_piw_ai_review_refresh "$policy" "$record" "$FM_PR_PATH" "$FM_PR_NUMBER" "$source_commit") || {
+      echo "error: cannot assess AI review evidence for $source_commit" >&2
+      exit 1
+    }
+    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    updated=$(printf '%s' "$state_json" | jq -c \
+      --arg sha "$source_commit" --argjson rec "$(jq -c '.record' <<< "$ai_out")" --arg now "$now" '
+      .ai_reviews = ((.ai_reviews // {}) + {($sha): $rec}) | .updated_at = $now')
+    piw_write_state "$state_file" "$updated"
+    jq -cn --argjson gen "$gen" --arg head "$source_commit" --argjson out "$ai_out" '
+      {generation: $gen, source_commit: $head, status: $out.status, satisfied: $out.satisfied,
+       deadline: $out.deadline, reason: $out.reason}'
+    [ "$(jq -r '.satisfied' <<< "$ai_out")" = true ]
+    ;;
+  ai-review-substitute)
+    id=${1:-}
+    [ -n "$id" ] || { usage; exit 1; }
+    fm_pr_task_id_valid "$id" || { echo "error: invalid task id '$id'" >&2; exit 1; }
+    shift
+    gen=
+    reviewer_id=
+    authority=
+    range=
+    evidence=
+    wt=
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --generation) gen=${2:-}; shift 2 ;;
+        --reviewer-id) reviewer_id=${2:-}; shift 2 ;;
+        --authority) authority=${2:-}; shift 2 ;;
+        --range) range=${2:-}; shift 2 ;;
+        --evidence) evidence=${2:-}; shift 2 ;;
+        --worktree) wt=${2:-}; shift 2 ;;
+        *) echo "error: unknown flag '$1'" >&2; exit 1 ;;
+      esac
+    done
+    [ -n "$gen" ] || { echo "error: --generation is required" >&2; exit 1; }
+    fm_pr_task_id_valid "$reviewer_id" 2>/dev/null || { echo "error: --reviewer-id is required and must be a task id" >&2; exit 1; }
+    [ -n "$authority" ] || { echo "error: --authority is required and must name who allowed the substitute review" >&2; exit 1; }
+    [ -n "$wt" ] && [ -d "$wt" ] || { echo "error: --worktree must be an existing directory" >&2; exit 1; }
+    [ -f "$evidence" ] && [ -s "$evidence" ] || { echo "error: --evidence must be a non-empty file" >&2; exit 1; }
+    case "$evidence" in
+      /*) ;;
+      *) echo "error: --evidence must be an absolute path" >&2; exit 1 ;;
+    esac
+    [[ $range =~ ^([0-9a-f]{7,40})\.\.([0-9a-f]{40})$ ]] || {
+      echo "error: --range must be <base>..<40-hex-head>" >&2
+      exit 1
+    }
+    base=${BASH_REMATCH[1]}
+    range_head=${BASH_REMATCH[2]}
+
+    piw_acquire_lock "$id"
+    state_file=$(fm_piw_state_path "$STATE" "$id")
+    [ -f "$state_file" ] || { echo "error: review state not initialized for '$id'" >&2; exit 1; }
+    state_json=$(cat "$state_file")
+    [ "$gen" = "$(jq -r '.current_generation' <<< "$state_json")" ] || {
+      echo "error: AI review substitution applies to the current generation only" >&2
+      exit 1
+    }
+    gen_json=$(jq -c --arg g "$gen" '.generations[$g] // empty' <<< "$state_json")
+    [ -n "$gen_json" ] || { echo "error: generation $gen does not exist for '$id'" >&2; exit 1; }
+    source_commit=$(jq -r '.source_commit' <<< "$gen_json")
+    [ "$range_head" = "$source_commit" ] || {
+      echo "error: range head $range_head is not generation $gen's frozen source commit $source_commit" >&2
+      exit 1
+    }
+    [ "$reviewer_id" != "$(jq -r '.author_task_id' <<< "$state_json")" ] || {
+      echo "error: the author cannot substitute for its own independent review" >&2
+      exit 1
+    }
+    [ "$reviewer_id" = "$(jq -r '.reviewer_task_id // ""' <<< "$state_json")" ] || {
+      echo "error: '$reviewer_id' is not the assigned independent reviewer" >&2
+      exit 1
+    }
+    git -C "$wt" cat-file -e "$base^{commit}" 2>/dev/null || {
+      echo "error: range base $base is not a commit available in $wt" >&2
+      exit 1
+    }
+    git -C "$wt" merge-base --is-ancestor "$base" "$range_head" 2>/dev/null || {
+      echo "error: range base $base is not an ancestor of $range_head" >&2
+      exit 1
+    }
+    evidence_sha=$(fm_piw_sha256_file "$evidence")
+    record=$(jq -c --arg sha "$source_commit" '.ai_reviews[$sha] // null' <<< "$state_json")
+    if [ "$(jq -r '.substitution // null' <<< "$record")" != null ]; then
+      same=$(jq -r --arg rev "$reviewer_id" --arg auth "$authority" --arg r "$range" --arg ev "$evidence_sha" '
+        .substitution | .reviewer_id == $rev and .authority == $auth and .range == $r and .evidence_sha256 == $ev' <<< "$record")
+      [ "$same" = true ] || {
+        echo "error: $source_commit already has a different recorded substitute review" >&2
+        exit 1
+      }
+    else
+      now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+      record=$(jq -c --arg rev "$reviewer_id" --arg auth "$authority" --arg r "$range" \
+        --arg ev "$evidence" --arg sha "$evidence_sha" --arg now "$now" '
+        (. // {}) + {requested_at: ((. // {}).requested_at // $now),
+          substitution: {reviewer_id: $rev, authority: $auth, range: $r,
+                         evidence_path: $ev, evidence_sha256: $sha, recorded_at: $now}}' <<< "$record")
+    fi
+    policy=$(jq -c '.policy' <<< "$state_json")
+    pr_url=$(jq -r '.pr_url' <<< "$gen_json")
+    fm_pr_url_parse "$pr_url" || { echo "error: invalid PR URL '$pr_url'" >&2; exit 1; }
+    ai_out=$(fm_piw_ai_review_refresh "$policy" "$record" "$FM_PR_PATH" "$FM_PR_NUMBER" "$source_commit") || {
+      echo "error: cannot assess AI review evidence for $source_commit" >&2
+      exit 1
+    }
+    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    updated=$(printf '%s' "$state_json" | jq -c \
+      --arg sha "$source_commit" --argjson rec "$(jq -c '.record' <<< "$ai_out")" --arg now "$now" '
+      .ai_reviews = ((.ai_reviews // {}) + {($sha): $rec}) | .updated_at = $now')
+    piw_write_state "$state_file" "$updated"
+    jq -cn --argjson gen "$gen" --arg head "$source_commit" --argjson out "$ai_out" '
+      {generation: $gen, source_commit: $head, status: $out.status, satisfied: $out.satisfied,
+       deadline: $out.deadline, reason: $out.reason}'
     ;;
   status)
     id=${1:-}
