@@ -7,6 +7,8 @@
 #   fm-prove-it-works.sh preflight <project> --project-dir <dir> [--role <implementer|reviewer>] [--checklist-timing <after_request|pre_request>]
 #   fm-prove-it-works.sh init <task-id> --project <project> --project-dir <dir> [--checklist-timing <after_request|pre_request>]
 #   fm-prove-it-works.sh request <task-id> --pr-url <url> --worktree <dir> [--submission-id <id>]
+#     Reviewer correction: --reviewer-id <id> --corrects-generation <N> --correction-note <changes and evidence citations>
+#     Use the current generation and retain its revisions, branches, intent and policy. Review the returned snapshot before recording a verdict.
 #   fm-prove-it-works.sh assign-reviewer <task-id> --reviewer-id <reviewer-id>
 #   fm-prove-it-works.sh deliver <task-id> --direction <to-reviewer|to-implementer> --generation <N> [--message <text> | --message-file <path>]
 #   fm-prove-it-works.sh reconcile <task-id>
@@ -19,8 +21,10 @@
 #
 # Start both roles with /go-pikachu "<absolute result_file>". The request returns
 # the shared path, generation, fingerprint and read-only evidence_snapshot.
-# The implementer owns Why, How and Evidences; the reviewer appends one entry under
-# Reviewer verdict before calling verdict. Start the entry with these two lines:
+# The implementer writes Why, How and Evidences; the assigned reviewer may
+# correct verified presentation under the prove-it-works skill's correction rule.
+# The reviewer appends one entry under Reviewer verdict before calling verdict.
+# Start the entry with these two lines:
 #   ### Round <N>
 #   Firstmate verdict: <fingerprint> | <reviewer-id> | <outcome> | <sorted failed stages or ->
 # Add findings citing the snapshot and reviewed revisions. Use commas without
@@ -297,11 +301,17 @@ case "$cmd" in
     pr_url=
     wt=
     submission_id=
+    reviewer_id=
+    corrects_generation=
+    correction_note=
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --pr-url) pr_url=${2:-}; shift 2 ;;
         --worktree) wt=${2:-}; shift 2 ;;
         --submission-id) submission_id=${2:-}; shift 2 ;;
+        --reviewer-id) reviewer_id=${2:-}; shift 2 ;;
+        --corrects-generation) corrects_generation=${2:-}; shift 2 ;;
+        --correction-note) correction_note=${2:-}; shift 2 ;;
         *) echo "error: unknown flag '$1'" >&2; exit 1 ;;
       esac
     done
@@ -378,6 +388,42 @@ case "$cmd" in
       echo "error: resubmission must use the original pull request" >&2
       exit 1
     fi
+    correction=null
+    if [ -n "$reviewer_id$corrects_generation$correction_note" ]; then
+      if ! [[ "$corrects_generation" =~ ^[1-9][0-9]*$ && "$correction_note" =~ [^[:space:]] ]] ||
+         [ -z "$reviewer_id" ] || [ -n "$submission_id" ]; then
+        echo "error: a reviewer correction requires --reviewer-id, --corrects-generation and --correction-note, without --submission-id" >&2
+        exit 1
+      fi
+      if ! jq -e --arg reviewer "$reviewer_id" '
+        .reviewer_task_id == $reviewer and .author_task_id != $reviewer
+      ' <<< "$state_json" >/dev/null; then
+        echo "error: only the assigned independent reviewer can record a correction" >&2
+        exit 1
+      fi
+      correction=$(jq -cn --arg reviewer "$reviewer_id" --argjson generation "$corrects_generation" --arg note "$correction_note" '
+        {reviewer_id: $reviewer, corrects_generation: $generation, note: $note}')
+      if jq -e --arg g "$cur_gen" --arg fp "$fingerprint" --argjson correction "$correction" '
+        .generations[$g] | .fingerprint == $fp and .reviewer_correction == $correction
+      ' <<< "$state_json" >/dev/null; then
+        piw_request_receipt "$state_json" "$cur_gen" "$result_file" true
+        exit 0
+      fi
+      if [ "$corrects_generation" != "$cur_gen" ] || ! jq -e --arg g "$cur_gen" \
+        --arg src "$pr_src_full" --arg src_branch "$pr_src_branch" --arg dest "$pr_dest_full" --arg dest_branch "$pr_dest_branch" \
+        --arg intent "$intent_sha" --arg policy "$policy_sha" '
+          .generations[$g] | .source_commit == $src and .source_branch == $src_branch and
+            .destination_commit == $dest and .destination_branch == $dest_branch and
+            .intent_sha256 == $intent and .policy_sha256 == $policy
+        ' <<< "$state_json" >/dev/null; then
+        echo "error: reviewer correction must retain the current submission's source, destination, intent and policy" >&2
+        exit 1
+      fi
+      if [ "$fingerprint" = "$cur_fp" ]; then
+        echo "error: reviewer correction must change the evidence or PR description" >&2
+        exit 1
+      fi
+    fi
     if [ -n "$submission_id" ] && jq -e --arg sub "$submission_id" --arg g "$cur_gen" --arg fp "$fingerprint" '
         any(.generations | to_entries[]; .value.submission_id == $sub and (.key != $g or .value.fingerprint != $fp))
       ' <<< "$state_json" >/dev/null; then
@@ -416,7 +462,8 @@ case "$cmd" in
       --arg fp "$fingerprint" \
       --arg sub "$submission_id" \
       --arg snap "$snap_dir" \
-      --arg proof "$snapshot_file" '
+      --arg proof "$snapshot_file" \
+      --argjson correction "$correction" '
       .current_generation = $gn
       | .approved_generation = null
       | .ready = false
@@ -442,7 +489,8 @@ case "$cmd" in
           evidence_snapshot: $proof,
           status: "pending_review",
           verdict: null
-        }')
+        }
+      | if $correction == null then . else .generations[$g].reviewer_correction = $correction end')
     piw_write_state "$state_file" "$updated"
     piw_request_receipt "$updated" "$new_gen" "$result_file" false
     ;;

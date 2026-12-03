@@ -485,6 +485,62 @@ piw check-ready piw-1 --worktree "$WT" >/dev/null || fail 'a natively resolved b
 rm -f "$BB_MOCK_STATE/comment_resolutions"
 printf '[]\n' > "$BB_MOCK_STATE/comments"
 
+# A presentation correction uses the same reviewer and immutable snapshot path.
+correction_id=piw-reviewer-correction
+correction_result="$DATA/$correction_id/result.md"
+piw init "$correction_id" --project widget --project-dir "$PROJ_DIR" >/dev/null
+mkdir -p "$DATA/$correction_id"
+cp "$TMP/initial-result" "$correction_result"
+cp "$BB_MOCK_STATE/pr_body" "$TMP/pr-body-before-correction"
+initial=$(piw request "$correction_id" --pr-url "$PR_URL" --worktree "$WT")
+piw assign-reviewer "$correction_id" --reviewer-id rev-1 >/dev/null
+append_verdict "$correction_result" "$initial" blocked -
+piw verdict "$correction_id" --generation 1 --reviewer-id rev-1 --outcome blocked >/dev/null
+proof_note='Updated stale artifact row and Summary heading after inspecting evidence/widget.png on the submitted range.'
+correct_evidence() {  # <reviewer> <original generation>
+  piw request "$correction_id" --pr-url "$PR_URL" --worktree "$WT" \
+    --reviewer-id "$1" --corrects-generation "$2" --correction-note "$proof_note"
+}
+! correct_evidence rev-1 1 >/dev/null 2>&1 || fail 'an unchanged candidate must not record a correction'
+awk '{ sub(/artifact pending/, "artifact verified at evidence/widget.png"); print }' "$correction_result" > "$TMP/corrected-result"
+cp "$TMP/corrected-result" "$correction_result"
+printf '## Why\nWidget fix\n' > "$BB_MOCK_STATE/pr_body"
+! correct_evidence other 1 >/dev/null 2>&1 || fail 'an unassigned reviewer corrected evidence'
+printf '%s\n' "$SRC_SHA" > "$BB_MOCK_STATE/pr_dest"
+! correct_evidence rev-1 1 >/dev/null 2>&1 || fail 'a reviewer correction accepted a different destination revision'
+printf '%s\n' "$DEST_SHA" > "$BB_MOCK_STATE/pr_dest"
+corrected=$(correct_evidence rev-1 1)
+jq -e --arg src "$SRC_SHA" --arg dest "$DEST_SHA" --arg fp "$(jq -r .fingerprint <<< "$initial")" '
+  .generation == 2 and .source_commit == $src and .destination_commit == $dest and
+  .reviewer_task_id == "rev-1" and .fingerprint != $fp and (.reused | not)
+' <<< "$corrected" >/dev/null || fail 'correction must bind new evidence to the same range and reviewer'
+correct_evidence rev-1 1 | jq -e '.generation == 2 and .reused' >/dev/null || fail 'correction replay must reuse the snapshot'
+grep -Fq 'artifact pending' "$(jq -r .evidence_snapshot <<< "$initial")" || fail 'correction mutated the original evidence snapshot'
+cmp -s "$TMP/pr-body-before-correction" "$(jq -r .pr_description_snapshot <<< "$initial")" || fail 'correction mutated the original description snapshot'
+grep -Fq 'artifact verified at evidence/widget.png' "$(jq -r .evidence_snapshot <<< "$corrected")" || fail 'corrected evidence was not captured'
+cmp -s "$BB_MOCK_STATE/pr_body" "$(jq -r .pr_description_snapshot <<< "$corrected")" || fail 'corrected description was not captured'
+expect_unready 'current generation 2 has no passing verdict' "$correction_id"
+append_verdict "$correction_result" "$initial" pass -
+! piw verdict "$correction_id" --generation 2 --reviewer-id rev-1 --outcome pass >/dev/null 2>&1 || fail 'old fingerprint approved a corrected candidate'
+cp "$TMP/corrected-result" "$correction_result"
+append_verdict "$correction_result" "$corrected" pass -
+piw verdict "$correction_id" --generation 2 --reviewer-id rev-1 --outcome pass >/dev/null
+write_pipeline '**' FAILED
+expect_unready 'native PR pipeline pull-requests:** did not pass' "$correction_id"
+write_pipeline '**' SUCCESSFUL
+write_status "$SRC_SHA" FAILED
+expect_unready 'is FAILED' "$correction_id"
+write_status "$SRC_SHA" SUCCESSFUL
+piw check-ready "$correction_id" --worktree "$WT" >/dev/null
+piw status "$correction_id" | jq -e --arg note "$proof_note" '
+  .ready and .approved_generation == 2 and .task_rounds_used == 0 and
+  [.verdict_history[] | .outcome] == ["blocked", "pass"] and
+  .generations["2"].reviewer_correction == {reviewer_id:"rev-1",corrects_generation:1,note:$note}
+' >/dev/null || fail 'corrected pass, prior verdict and correction citations must persist without consuming a failure round'
+cp "$TMP/pr-body-before-correction" "$BB_MOCK_STATE/pr_body"
+expect_unready 'PR description changed after review' "$correction_id"
+pass 'Assigned reviewer corrects evidence on the same revisions and passes only the final verified snapshot'
+
 # Direct worker-to-worker delivery + same-message replay after interruption
 # The lab is opt-in because the guard requires a known running fleet session.
 if [ "${FM_PIW_LIVE_HERDR:-0}" = 1 ]; then

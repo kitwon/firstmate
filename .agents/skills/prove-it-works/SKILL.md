@@ -30,13 +30,28 @@ Pass the request metadata and assigned reviewer ID, and confirm the saved reques
 After initial assignment, routine findings (`deliver --direction to-implementer`) and resubmissions (`request` followed by `deliver --direction to-reviewer`) flow directly between workers through the existing durable steering inbox (`bin/fm-send.sh`).
 If a review record is saved before delivery completes, run `bin/fm-prove-it-works.sh reconcile <task-id>` to retry the exact same saved message.
 If the original reviewer cannot resume after a restart, restore the independent reviewer role from the durable artifacts and rebind it with `assign-reviewer`.
-The reviewer uses `knock-off` to check the submitted snapshot and actual artifacts against the intent and feature, and requires completed acceptance evidence before passing.
+The reviewer uses `knock-off` to check the submitted snapshot and actual artifacts against intent and feature behavior, then follows the correction rule below for any presentation mismatch.
 Before the first request and before every resubmission, the implementer runs the brief's pre-submission self-check: it compares the final artifact with the task intent, the authoritative reference the task names, and the acceptance rows it is about to submit.
 The reviewer verifies that self-check rather than repeating it, so a row that already has independent evidence for the same input, scope, and environment keeps that evidence with a trace to the revision and artifact that proved it.
 An affected or uncertain row needs fresh independent evidence for the current revision, and a reused row never counts as new evidence for a changed input, scope, or environment.
 Reuse never creates a second evidence store: the trace lives in the row, and the original proof stays immutable in its generation snapshot.
-The reviewer appends findings and the verdict under `## Reviewer verdict` in the shared artifact, preserving the implementation evidence and earlier verdicts.
-Review implementation files and Bitbucket read-only.
+The reviewer appends findings and the verdict under `## Reviewer verdict` in the shared artifact, preserving earlier verdicts.
+
+### Corrections by the assigned reviewer
+
+Correct presentation in the mutable `result.md` and existing Bitbucket PR description when inspection already proves the facts for the submitted source and destination.
+Examples include fixing template headings, pointing an Artifact cell at an inspected artifact, and replacing a stale pending check with its independently verified exact-revision result.
+Keep source files, commits, merge, and deployment outside this authority.
+Send code findings and missing or unverified proof through the ordinary fail or blocker path, including any gap that remains after a presentation correction.
+
+Before editing, compare the current result and live PR with the assigned generation, including both branch revisions and the description, and stop if another submission or edit intervened.
+Preserve all snapshots and prior verdicts.
+For a description correction, follow `bitbucket-axi`'s description-only update procedure and save a fresh `pr view --json` readback for the final Markdown and rendered HTML checks.
+Use the reviewer correction form of `request` in `bin/fm-prove-it-works.sh --help` with the original generation and assigned reviewer ID.
+In the correction note, record each change and cite its supporting artifact or exact-revision check.
+Use the returned generation and fingerprint, rerun `knock-off` on that snapshot and final PR body, and revalidate affected rows.
+Record the verdict for that generation as the same reviewer, without sending the presentation correction to the implementer for resubmission.
+Recommend `pass` when the independent implementation review, acceptance evidence, required CI, AI review and final PR presentation pass, including after a reviewer correction.
 
 ## Verdicts, rounds, and readiness
 
