@@ -21,6 +21,7 @@
 #
 # Start both roles with /go-pikachu "<absolute result_file>". The request returns
 # the shared path, generation, fingerprint and read-only evidence_snapshot.
+# Pass reviewer_contract to the reviewer, which must read it before judging.
 # The implementer writes Why, How and Evidences; the assigned reviewer may
 # correct verified presentation under the prove-it-works skill's correction rule.
 # The reviewer appends one entry under Reviewer verdict before calling verdict.
@@ -182,13 +183,15 @@ piw_pr_body() {  # <raw-pr-json>
 }
 
 piw_request_receipt() {  # <state-json> <generation> <result.md> <reused>
-  jq -c --arg gen "$2" --arg result "$3" --argjson reused "$4" '
+  jq -c --arg gen "$2" --arg result "$3" --argjson reused "$4" \
+    --arg contract "$FM_ROOT/.agents/skills/prove-it-works/SKILL.md" '
     .reviewer_task_id as $reviewer
     | .generations[$gen]
     | {generation, fingerprint, pr_url, source_commit, destination_commit,
        result_file: $result, evidence_snapshot,
        pr_description_snapshot: (.snapshot_dir + "/pr-body.md"),
        reviewer_invocation: ("/go-pikachu " + ($result | @json)),
+       reviewer_contract: $contract,
        reviewer_task_id: $reviewer, needs_reviewer_assign: ($reviewer == ""), reused: $reused}
   ' <<< "$1"
 }

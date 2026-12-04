@@ -26,21 +26,34 @@ When the implementation worker reports `done: review requested for PR <url>`, ru
 The request returns the absolute shared `result_file`, immutable `evidence_snapshot`, `generation`, and `fingerprint` for the exact candidate.
 For the first generation (`needs_reviewer_assign: true`), run `bin/fm-prove-it-works.sh preflight <project> --project-dir <dir> --role reviewer`, spawn one fresh independent reviewer, and bind it with `bin/fm-prove-it-works.sh assign-reviewer <task-id> --reviewer-id <reviewer-id>`.
 Use the request’s `reviewer_invocation` to open `/go-pikachu` with the same absolute path the implementer used.
-Pass the request metadata and assigned reviewer ID, and confirm the saved request and assignment to the implementer so the default `after_request` checklist can proceed.
+Pass the request metadata, including `reviewer_contract`, and the assigned reviewer ID, and confirm the saved request and assignment to the implementer so the default `after_request` checklist can proceed.
+The reviewer reads `reviewer_contract` before judging; that absolute path is the authoritative reviewer instruction when the skill name does not resolve in the reviewer session.
 After initial assignment, routine findings (`deliver --direction to-implementer`) and resubmissions (`request` followed by `deliver --direction to-reviewer`) flow directly between workers through the existing durable steering inbox (`bin/fm-send.sh`).
 If a review record is saved before delivery completes, run `bin/fm-prove-it-works.sh reconcile <task-id>` to retry the exact same saved message.
-If the original reviewer cannot resume after a restart, restore the independent reviewer role from the durable artifacts and rebind it with `assign-reviewer`.
-The reviewer uses `knock-off` to check the submitted snapshot and actual artifacts against intent and feature behavior, then follows the correction rule below for any presentation mismatch.
+If the original reviewer cannot resume after a restart, restore the independent reviewer role from the durable artifacts, rebind it with `assign-reviewer`, and pass the replacement the receipt’s `reviewer_contract`.
+The reviewer uses `knock-off` and the description coverage check below to check the submitted snapshot and actual artifacts against intent and feature behavior, then follows the correction rule below for any presentation mismatch.
 Before the first request and before every resubmission, the implementer runs the brief's pre-submission self-check: it compares the final artifact with the task intent, the authoritative reference the task names, and the acceptance rows it is about to submit.
 The reviewer verifies that self-check rather than repeating it, so a row that already has independent evidence for the same input, scope, and environment keeps that evidence with a trace to the revision and artifact that proved it.
 An affected or uncertain row needs fresh independent evidence for the current revision, and a reused row never counts as new evidence for a changed input, scope, or environment.
 Reuse never creates a second evidence store: the trace lives in the row, and the original proof stays immutable in its generation snapshot.
 The reviewer appends findings and the verdict under `## Reviewer verdict` in the shared artifact, preserving earlier verdicts.
 
+### PR-description coverage
+
+The reviewer checks the PR description against the task, not only against the submitted acceptance rows: derive the in-scope cases and their boundary controls from `## Why`, the accepted scope, and the behavior the diff affects, then compare that case set with the feature claims and evidence in the pinned final description.
+Deriving those cases is a coverage check, not a repeat of the implementer's execution.
+Each derived case needs a visible result in the description plus a traceable artifact or exact check, an accurate scope and environment, and an explicit disposition when it is blocked or excluded.
+Open every linked artifact and confirm it depicts the claimed feature and scenario; check the final rendered description and its images where accessible, and record which proof was verified from its contents and which depends on a signed-in or rendered surface the reviewer could not see.
+A different feature’s screenshot, an inaccessible or mismatched artifact, a generic count, a claimed pass with no executed case, or a required case the description omits cannot earn a passing PR-description review.
+A case whose own evidence shows the claimed behavior does not hold takes the ordinary fail or blocked disposition; a truthful disclosure never turns an uncovered required case into a pass.
+Screenshots are required only where the feature or task calls for visual proof, and the reviewer does not invent exclusions, a universal test matrix, or a mechanical body parser; the case set follows the intent and affected behavior.
+Use the existing stages: `pr_body` for a description that misstates or omits a derived case, `acceptance_evidence` for proof that is missing or does not exercise the case, and `intent_scope` for a case set that departs from the accepted scope.
+When independently sufficient proof already establishes a case, the reviewer may correct the description presentation and re-pin under the correction rule below; otherwise the missing proof keeps the ordinary fail or blocker path.
+
 ### Corrections by the assigned reviewer
 
 Correct presentation in the mutable `result.md` and existing Bitbucket PR description when inspection already proves the facts for the submitted source and destination.
-Examples include fixing template headings, pointing an Artifact cell at an inspected artifact, and replacing a stale pending check with its independently verified exact-revision result.
+Examples include fixing template headings, pointing an Artifact cell at an inspected artifact, mapping a feature claim to proof the reviewer independently inspected, and replacing a stale pending check with its independently verified exact-revision result.
 Keep source files, commits, merge, and deployment outside this authority.
 Send code findings and missing or unverified proof through the ordinary fail or blocker path, including any gap that remains after a presentation correction.
 

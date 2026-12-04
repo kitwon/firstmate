@@ -335,6 +335,8 @@ req1=$(bash "$ROOT/bin/fm-prove-it-works.sh" request piw-1 --pr-url "$PR_URL" --
 reviewer_start=$(jq -r '.reviewer_invocation' <<< "$req1")
 grep -Fq "$reviewer_start" "$DATA/piw-1/brief.md" || fail "implementer and reviewer starts must use the same path"
 [ "$(jq -r '.result_file' <<< "$req1")" = "$RESULT" ] || fail "reviewer must open the shared result"
+[ "$(jq -r '.reviewer_contract' <<< "$req1")" = "$ROOT/.agents/skills/prove-it-works/SKILL.md" ] || fail "request must name the authoritative reviewer contract"
+[ -f "$(jq -r '.reviewer_contract' <<< "$req1")" ] || fail "reviewer contract must exist at the handed-off path"
 snapshot1=$(jq -r '.evidence_snapshot' <<< "$req1")
 grep -Fq 'Widget refresh artifact pending' "$snapshot1" || fail "first snapshot must preserve pending evidence"
 ! grep -q '^## Reviewer verdict' "$snapshot1" || fail "reviewer history leaked into implementation snapshot"
