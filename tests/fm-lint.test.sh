@@ -1764,23 +1764,34 @@ SH
 }
 
 test_worker_trees_stop_on_signal() {
-  local tmp fakebin fixture jobs telemetry lint_tmp pid_file out_file telemetry_file
-  local parent_pid shellcheck_pid i parent_rc survivor
+  local tmp fakebin small_fixture big_fixture bash32_owner owner_bin flavor signal jobs telemetry
+  local label lint_tmp pids_file telemetry_file parent_pid i expected_rc parent_rc left
+  local shellcheck_pid worker_pid leaked line want
   tmp=$(fm_test_tmproot fm-lint-signal)
   mkdir -p "$tmp"
   fakebin=$(fm_fakebin "$tmp")
-  fixture="$tmp/good.sh"
-  cat > "$fixture" <<'SH'
+  small_fixture="$tmp/small.sh"
+  big_fixture="$tmp/big.sh"
+  cat > "$small_fixture" <<'FIXTURE'
 #!/usr/bin/env bash
 printf '%s\n' "${1:-ok}"
-SH
+FIXTURE
+  # Distinct weights keep one root on each shard, so jobs=2 starts both workers.
+  {
+    cat "$small_fixture"
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+      printf '# padding line %s\n' "$_"
+    done
+  } > "$big_fixture"
+  # Each stub records "<its pid> <its parent, the lint worker>" and blocks, so a
+  # case can prove the whole tree is gone.
   cat > "$fakebin/shellcheck" <<'SH'
 #!/usr/bin/env bash
 if [ "${1:-}" = "--version" ]; then
   printf 'ShellCheck - shell script analysis tool\nversion: 0.11.0\n'
   exit 0
 fi
-printf '%s\n' "$$" > "$FM_TEST_SHELLCHECK_PID"
+printf '%s %s\n' "$$" "$PPID" >> "$FM_TEST_SHELLCHECK_PIDS"
 trap 'exit 143' HUP INT TERM
 while :; do
   sleep 1
@@ -1788,55 +1799,89 @@ done
 SH
   chmod +x "$fakebin/shellcheck"
 
-  for jobs in 1 2; do
-    for telemetry in off on; do
-      lint_tmp="$tmp/lint-$jobs-$telemetry"
-      pid_file="$tmp/shellcheck-$jobs-$telemetry.pid"
-      out_file="$tmp/output-$jobs-$telemetry"
-      telemetry_file=
-      mkdir -p "$lint_tmp"
-      if [ "$telemetry" = on ]; then
-        telemetry_file="$tmp/telemetry-$jobs.tsv"
-      fi
-      PATH="$fakebin:$PATH" TMPDIR="$lint_tmp" FM_LINT_JOBS="$jobs" \
-        FM_LINT_TELEMETRY="$telemetry_file" FM_TEST_SHELLCHECK_PID="$pid_file" \
-        "$LINT" "$fixture" > "$out_file" 2>&1 &
-      parent_pid=$!
-      i=0
-      while [ "$i" -lt 500 ] && [ ! -s "$pid_file" ]; do
-        kill -0 "$parent_pid" 2>/dev/null || break
-        sleep 0.01
-        i=$((i + 1))
+  # The worker exec fix in fm_lint_worker_watch_owner exists for hosts whose
+  # /bin/bash is 3.2, where a background function gets an intermediate process.
+  # Prove that cancellation there too instead of trusting the newer shell.
+  bash32_owner=
+  if [ -x /bin/bash ] && /bin/bash -c 'case ${BASH_VERSINFO[0]} in [0-3]) exit 0 ;; *) exit 1 ;; esac'; then
+    printf '#!/bin/sh\nexec /bin/bash "%s" "$@"\n' "$LINT" > "$tmp/lint-bash32"
+    chmod +x "$tmp/lint-bash32"
+    bash32_owner="$tmp/lint-bash32"
+  fi
+
+  for flavor in native bash32; do
+    [ "$flavor" = native ] || [ -n "$bash32_owner" ] || continue
+    owner_bin=$LINT
+    [ "$flavor" = native ] || owner_bin=$bash32_owner
+    for signal in TERM KILL; do
+      case "$signal" in TERM) expected_rc=143 ;; KILL) expected_rc=137 ;; esac
+      for jobs in 1 2; do
+        for telemetry in off on; do
+          label="owner=$flavor signal=$signal jobs=$jobs telemetry=$telemetry"
+          lint_tmp="$tmp/lint-$flavor-$signal-$jobs-$telemetry"
+          pids_file="$tmp/shellcheck-$flavor-$signal-$jobs-$telemetry.pids"
+          telemetry_file=
+          [ "$telemetry" = off ] || telemetry_file="$tmp/telemetry-$flavor-$signal-$jobs.tsv"
+          mkdir -p "$lint_tmp"
+          : > "$pids_file"
+          PATH="$fakebin:$PATH" TMPDIR="$lint_tmp" FM_LINT_JOBS="$jobs" \
+            FM_LINT_TELEMETRY="$telemetry_file" FM_TEST_SHELLCHECK_PIDS="$pids_file" \
+            "$owner_bin" "$small_fixture" "$big_fixture" \
+            > "$tmp/output-$flavor-$signal-$jobs-$telemetry" 2>&1 &
+          parent_pid=$!
+          want=$jobs
+          i=0
+          while [ "$i" -lt 500 ] && [ "$(wc -l < "$pids_file" | tr -d ' ')" -lt "$want" ]; do
+            kill -0 "$parent_pid" 2>/dev/null || break
+            sleep 0.01
+            i=$((i + 1))
+          done
+          if [ "$(wc -l < "$pids_file" | tr -d ' ')" -lt "$want" ]; then
+            kill -TERM "$parent_pid" 2>/dev/null || true
+            wait "$parent_pid" 2>/dev/null || true
+            fail "$label did not start $want blocking ShellCheck process(es)"
+          fi
+          kill -"$signal" "$parent_pid" 2>/dev/null \
+            || fail "$label owner could not be stopped"
+          parent_rc=0
+          wait "$parent_pid" 2>/dev/null || parent_rc=$?
+          left=0
+          i=0
+          while [ "$i" -lt 200 ]; do
+            left=0
+            while read -r shellcheck_pid worker_pid; do
+              [ -n "$shellcheck_pid" ] || continue
+              kill -0 "$shellcheck_pid" 2>/dev/null && left=$((left + 1))
+              kill -0 "$worker_pid" 2>/dev/null && left=$((left + 1))
+            done < "$pids_file"
+            [ "$left" -eq 0 ] && break
+            sleep 0.05
+            i=$((i + 1))
+          done
+          [ "$parent_rc" -eq "$expected_rc" ] \
+            || fail "$label exit was $parent_rc, expected $expected_rc"
+          if [ "$left" -ne 0 ]; then
+            leaked=
+            while read -r shellcheck_pid worker_pid; do
+              [ -n "$shellcheck_pid" ] || continue
+              line=$(ps -o pid=,ppid=,pgid=,comm= -p "$shellcheck_pid" -p "$worker_pid" 2>/dev/null)
+              [ -z "$line" ] || leaked="$leaked; $line"
+              kill -KILL "$shellcheck_pid" "$worker_pid" 2>/dev/null || true
+            done < "$pids_file"
+            fail "$label left processes running after the owner was $signal:$leaked"
+          fi
+          # An owner stopped by KILL runs no cleanup of its own, so the leftover
+          # temporary-state assertion only applies to the orderly TERM control.
+          [ "$signal" = KILL ] \
+            || [ -z "$(find "$lint_tmp" -mindepth 1 -maxdepth 1 -name 'fm-lint.*' -print -quit)" ] \
+            || fail "$label left temporary worker state"
+        done
       done
-      [ -s "$pid_file" ] || {
-        kill -TERM "$parent_pid" 2>/dev/null || true
-        wait "$parent_pid" 2>/dev/null || true
-        fail "jobs=$jobs telemetry=$telemetry did not start ShellCheck"
-      }
-      shellcheck_pid=$(cat "$pid_file")
-      kill -TERM "$parent_pid" 2>/dev/null \
-        || fail "jobs=$jobs telemetry=$telemetry parent could not be interrupted"
-      parent_rc=0
-      wait "$parent_pid" 2>/dev/null || parent_rc=$?
-      survivor=0
-      i=0
-      while [ "$i" -lt 100 ] && kill -0 "$shellcheck_pid" 2>/dev/null; do
-        sleep 0.01
-        i=$((i + 1))
-      done
-      if kill -0 "$shellcheck_pid" 2>/dev/null; then
-        survivor=1
-        kill -KILL "$shellcheck_pid" 2>/dev/null || true
-      fi
-      [ "$parent_rc" -eq 143 ] \
-        || fail "jobs=$jobs telemetry=$telemetry signal exit was $parent_rc, expected 143"
-      [ "$survivor" -eq 0 ] \
-        || fail "jobs=$jobs telemetry=$telemetry left ShellCheck running"
-      [ -z "$(find "$lint_tmp" -mindepth 1 -maxdepth 1 -name 'fm-lint.*' -print -quit)" ] \
-        || fail "jobs=$jobs telemetry=$telemetry left temporary worker state"
     done
   done
-  pass "jobs=1 and jobs=2 stop complete worker trees with and without telemetry"
+  [ -z "$bash32_owner" ] \
+    || pass "a worker stops after an uncleaned owner KILL under /bin/bash 3.2 too"
+  pass "jobs=1 and jobs=2 stop complete worker trees on TERM and on an uncleaned KILL, with and without telemetry"
 }
 
 test_root_deadline_names_the_root_and_reaps_the_tree() {

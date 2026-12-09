@@ -54,7 +54,10 @@
 # shards, and each worker runs ONE canonical root per ShellCheck process, so a
 # run holds at most JOBS concurrent ShellCheck processes. Diagnostics replay
 # in stable shard/root order. FM_LINT_JOBS=1 changes concurrency, not diagnostics
-# or exit selection.
+# or exit selection. Each worker stops itself when the owner that spawned it is
+# gone, so an owner killed without running its cleanup - an outer tool timeout's
+# SIGKILL, say - cannot leave the worker and its ShellCheck children running as
+# orphans.
 # --partition <k>of<n> splits the selected inventory across n CI runners,
 # each with those same concurrency-limited workers. Partitions of the full
 # canonical set are complete, disjoint, and byte-weight balanced; --list-files
@@ -143,13 +146,47 @@ if [ -r "$SELF_DIR/fm-timeout-lib.sh" ]; then
 fi
 
 FM_LINT_WORKER_RUN_PID=
+FM_LINT_WORKER_PGID=
+FM_LINT_OWNER_WATCH_PID=
 FM_LINT_WORKER_ARGS=()
 # shellcheck disable=SC2329 # Registered by the private worker's signal traps.
 fm_lint_worker_stop() {
-  [ -n "$FM_LINT_WORKER_RUN_PID" ] || return 0
-  kill "$FM_LINT_WORKER_RUN_PID" 2>/dev/null || true
-  wait "$FM_LINT_WORKER_RUN_PID" 2>/dev/null || true
-  FM_LINT_WORKER_RUN_PID=
+  if [ -n "$FM_LINT_OWNER_WATCH_PID" ]; then
+    kill "$FM_LINT_OWNER_WATCH_PID" 2>/dev/null || true
+    FM_LINT_OWNER_WATCH_PID=
+  fi
+  if [ -n "$FM_LINT_WORKER_RUN_PID" ]; then
+    kill "$FM_LINT_WORKER_RUN_PID" 2>/dev/null || true
+    wait "$FM_LINT_WORKER_RUN_PID" 2>/dev/null || true
+    FM_LINT_WORKER_RUN_PID=
+    return 0
+  fi
+  # A root launched but not yet recorded in FM_LINT_WORKER_RUN_PID is still a
+  # child of this worker's own process group, so the group catches that window.
+  # The bounded watchdog setpgid's away from this group and tears itself down.
+  [ -n "$FM_LINT_WORKER_PGID" ] || return 0
+  trap '' HUP INT TERM
+  kill -TERM -- "-$FM_LINT_WORKER_PGID" 2>/dev/null || true
+}
+
+# A worker runs in its own process group, so an owner that dies without running
+# its cleanup cannot signal it. This watch closes that gap: when the owner pid
+# disappears, the worker is signalled to stop through the traps it installed,
+# and an owner that dies without running its cleanup cannot leave it running.
+# The watch execs Perl so its parent stays this worker under every Bash version,
+# and the 0.2s poll is cheap next to a parent-death signal the host shell cannot
+# request.
+fm_lint_worker_watch_owner() {  # <owner-pid> <worker-pid>
+  # shellcheck disable=SC2016  # Single quotes are deliberate: these are Perl variables.
+  exec "${FM_LINT_PERL_BIN:-perl}" -e '
+    my ($owner, $worker) = @ARGV;
+    while (1) {
+      select undef, undef, undef, 0.2;
+      exit 0 if getppid() != $worker;
+      next if kill(0, $owner);
+      kill "TERM", $worker;
+      exit 0;
+    }' "$1" "$2"
 }
 
 # EPOCHREALTIME's decimal separator follows the locale - ".", ",", or the
@@ -383,6 +420,11 @@ fm_lint_worker() {  # <manifest> <output-dir> <shard-index>
     trap 'fm_lint_worker_stop; exit 129' HUP
     trap 'fm_lint_worker_stop; exit 130' INT
     trap 'fm_lint_worker_stop; exit 143' TERM
+    FM_LINT_WORKER_PGID=$(ps -o pgid= -p $$ 2>/dev/null | tr -d '[:space:]')
+    if [ -n "${FM_LINT_INTERNAL_OWNER_PID:-}" ]; then
+      fm_lint_worker_watch_owner "$FM_LINT_INTERNAL_OWNER_PID" "$$" </dev/null >/dev/null 2>&1 &
+      FM_LINT_OWNER_WATCH_PID=$!
+    fi
     FM_LINT_WORKER_ARGS=(--norc)
     if [ "${FM_LINT_INTERNAL_FOLLOW_SOURCES:-1}" -eq 1 ]; then
       FM_LINT_WORKER_ARGS+=(--external-sources)
@@ -1393,6 +1435,7 @@ fm_lint_run_worker() {  # <worker-index>
     FM_LINT_INTERNAL_PROGRESS="$PROGRESS"
     FM_LINT_SHELLCHECK="$SHELLCHECK_BIN"
     FM_LINT_PERL_BIN="$PERL_BIN"
+    FM_LINT_INTERNAL_OWNER_PID="$$"
   )
   if [ -n "$TELEMETRY" ] && [ -x /usr/bin/time ]; then
     if [ "$(uname)" = Darwin ]; then
